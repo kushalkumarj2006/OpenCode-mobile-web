@@ -2,11 +2,9 @@
 
 # 📱 OpenCode Mobile Web
 
-**Self-hosted [OpenCode](https://opencode.ai) AI coding agent on free notebook compute — paired to your phone in one link.**
+**Self-hosted [OpenCode](https://opencode.ai) on free Kaggle notebook compute — paired to your phone in one link.**
 
-*Run a full OpenCode server on Kaggle. Connect from any phone browser — no app install, no paid servers.*
-
-[🚀 Quick Start](#-quick-start) · [🧠 How It Works](#-how-it-works) · [📚 Technical Deep-Dive](TECHNICAL.md) · [❓ FAQ](#-faq)
+[Quick Start](#-quick-start) · [Screenshots](#-screenshots) · [Technical Deep-Dive](TECHNICAL.md) · [Recreate the E2E](RECREATE.md)
 
 </div>
 
@@ -14,47 +12,12 @@
 
 ## 🎯 Overview
 
-| Property | Value |
-|----------|-------|
-| **What it is** | A single-file Python bootstrap (`main.py`) that turns a Kaggle notebook into a persistent OpenCode server |
-| **Runtime** | Kaggle notebook (Python 3.10+, Kaggle Paths enabled) |
-| **Dependencies** | Python standard library only — `IPython` and `tqdm` are optional cosmetics |
-| **Output** | A one-tap **remote pairing link** (`…/auth/connect/…`) you open on your phone |
-| **Client** | Any mobile or desktop browser — nothing to install |
-| **Persistence** | Config, sessions, and credentials survive across notebook runs via `/kaggle/working` |
-| **Cost** | Free — runs on Kaggle's free-tier VMs |
-
-> **Why this exists:** OpenCode is a powerful terminal AI coding agent, but it normally lives on your laptop. This project lifts it onto free cloud compute, keeps its state persistent, and hands you a secure pairing URL so you can drive it from your pocket.
-
----
-
-## ✨ Features
-
-- **🔗 One-link pairing** — a PTY-scraped `opencode pair --remote` URL, printed the moment the server is up. Cookie-free pairing on OpenCode v2.6+.
-- **💾 Persistence that survives reboots** — XDG directories are symlinked into `/kaggle/working`, so config, auth, and MCP state outlive the ephemeral VM.
-- **🧭 IST-stamped workspaces** — every run gets a fresh, timestamped workspace (`OCMobile/<DDMMYYhhmmAP>`), so sessions never collide.
-- **🔄 Self-updating configs** — `RULES.md` and `HANDOFF_TEMPLATE.md` are pulled from this repo on every run; `opencode.json` is merged atomically with a `.bak` safety copy.
-- **🔐 Credential hygiene** — env files written `0600`, secrets never echoed to output, global setup delegated to `oc-setup.sh` with an append-only contract.
-- **📊 Clean output** — live status line in Kaggle/Jupyter (via `IPython.display`), progress bar when `tqdm` is present, plain stdout otherwise.
-
----
+`main.py` is a single-file Python bootstrap (stdlib only) that turns a Kaggle notebook into a persistent OpenCode server and prints a one-time pairing link. State (config, sessions, credentials) survives across notebook runs via `/kaggle/working`.
 
 ## 🚀 Quick Start
 
-### 1. Configure the notebook
-
-In the notebook editor sidebar:
-
-| Setting | Required value | Why |
-|---------|----------------|-----|
-| **Internet** | ✅ On | Downloads the bootstrap and the OpenCode CLI |
-| **Persistence** | ✅ **Files** (or **Files & Variables**) | `/kaggle/working` must survive so config, sessions, and credentials persist |
-
-> ⚠️ **New Kaggle accounts:** turning on Internet may require **phone number verification**. Each phone number can only be verified **once** — verify on the account you intend to keep using.
-
-### 2. Run the bootstrap
-
-Paste this into a cell and run it:
+1. In the Kaggle notebook sidebar enable **Internet** and **Persistence → Files**.
+2. Run this cell:
 
 ```python
 import urllib.request, time
@@ -62,157 +25,73 @@ exec(urllib.request.urlopen("https://raw.githubusercontent.com/kushalkumarj2006/
 for _ in range(12*3600): time.sleep(1)
 ```
 
-The first line fetches and executes `main.py` — all seven setup steps run automatically. The sleep loop then keeps the notebook (and the OpenCode server) alive for up to **12 hours**.
+3. Open the printed `Remote link: https://.../auth/connect/...` on your phone. Need another link later? Call `newremote()` in any cell.
 
-### 3. Grab your link
+> New Kaggle accounts may need phone verification to enable Internet (one verification per phone number).
 
-While the cell is running, the summary block is printed:
+## 🧠 What It Does
 
-```text
-----------------------------------------
-OpenCode:    <version>
-Workspace:   /kaggle/working/OCMobile/<IST-timestamp>
-Remote link: https://<host>/auth/connect/<token>
-----------------------------------------
-```
+1. Creates XDG dirs and symlinks them into `/kaggle/working`
+2. Installs `@opencode/cli` globally
+3. Syncs `RULES.md`, `HANDOFF_TEMPLATE.md`, and merges `opencode.json`
+4. Wires environment variables (`.opencode-env`, `.bashrc`, `/etc/environment`)
+5. Runs `oc-setup.sh` and loads credentials
+6. Starts the OpenCode service inside the IST-stamped workspace `OCMobile/<timestamp>`
+7. Spawns `opencode pair --remote --yes` in a PTY and scrapes the pairing URL
 
-### 4. Open the link on your phone
+See [TECHNICAL.md](TECHNICAL.md) for architecture and internals, and [RECREATE.md](RECREATE.md) for the exact end-to-end walkthrough (bootstrap, mobile Playwright/CDP automation, coordinates, URL log, screenshots).
 
-That's it — your phone's browser becomes the OpenCode client, talking to the server running on the notebook VM.
+## 🖼️ Screenshots
 
-> 💡 **Need a fresh link later?** Call `newremote()` in any cell.
-> ⚠️ **Upgrading from OpenCode v2.5.1?** Pairing is cookie-free on v2.6+ — re-pair once after upgrading.
-
----
-
-## 🧠 How It Works
-
-The bootstrap runs seven deterministic steps, then leaves a running service and a URL:
-
-```mermaid
-flowchart TB
-    subgraph VM["☁️ Kaggle Notebook VM (ephemeral)"]
-        S1["1 · Directories & symlinks<br/>XDG dirs → /kaggle/working"]
-        S2["2 · Install @opencode/cli<br/>npm global, fresh each run"]
-        S3["3 · Sync configs<br/>RULES.md · HANDOFF_TEMPLATE.md · opencode.json"]
-        S4["4 · Env wiring<br/>.opencode-env · /etc/environment · .bashrc"]
-        S5["5 · Run oc-setup.sh<br/>replay global setup, load credentials"]
-        S6["6 · Start OpenCode service<br/>inside IST-stamped workspace"]
-        S7["7 · Pairing link<br/>opencode pair --remote via PTY"]
-        S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
-    end
-
-    subgraph PERSIST["💾 Persistent Storage (/kaggle/working)"]
-        CFG[".config/opencode<br/>RULES.md · opencode.json"]
-        DATA[".local/share/opencode<br/>sessions · auth"]
-        STATE[".local/state/opencode<br/>service state"]
-        SECRETS[".opencode<br/>credentials (0600)"]
-    end
-
-    subgraph PHONE["📱 Your Devices"]
-        BROWSER["Mobile / Desktop Browser<br/>OpenCode Web Client"]
-    end
-
-    S3 -. "fetch from GitHub raw" .-> CFG
-    S6 -. "reads / writes" .-> DATA
-    S6 -. "service.json" .-> STATE
-    S5 -. "configure_*_env" .-> SECRETS
-    S7 -->|"pairing URL"| BROWSER
-    BROWSER <-->|"HTTPS · WebSocket"| S6
-
-    style VM fill:#1e3a5f,stroke:#00bcd4,color:#fff
-    style PERSIST fill:#1b4332,stroke:#40916c,color:#fff
-    style PHONE fill:#4a1942,stroke:#c2185b,color:#fff
-    style S7 fill:#ff6f00,stroke:#e65100,color:#fff
-```
-
-### The pairing handshake
-
-```mermaid
-sequenceDiagram
-    participant NB as 📓 Notebook (main.py)
-    participant SVC as ⚙️ OpenCode Service
-    participant CLI as 🔗 opencode pair --remote
-    participant PH as 📱 Phone Browser
-
-    NB->>SVC: opencode service restart (workspace cwd)
-    SVC-->>NB: service.json written, server listening
-    NB->>CLI: spawn in PTY, --yes
-    loop up to 60s
-        CLI-->>NB: PTY output (ANSI-stripped)
-        NB->>NB: regex scan for /auth/connect/ URL
-    end
-    NB-->>PH: prints Remote link (one-time use)
-    PH->>SVC: opens link, authenticates session
-    SVC-->>PH: OpenCode web client ready
-```
-
----
-
-## 📂 What Lives Where
-
-| Path | Purpose | Survives reboots? |
-|------|---------|:-----------------:|
-| `/kaggle/working/.config/opencode` | OpenCode config, `RULES.md`, `opencode.json` | ✅ |
-| `/kaggle/working/.local/share/opencode` | Sessions, auth state | ✅ |
-| `/kaggle/working/.local/state/opencode` | Service state (`service.json`) | ✅ |
-| `/kaggle/working/.opencode` | Credentials & MCP auth (mode `0600`) | ✅ |
-| `/kaggle/working/OCMobile/<timestamp>` | Per-session IST workspace | ✅ |
-| `/kaggle/working/oc-setup.sh` | Append-only global setup script | ✅ |
-| `/kaggle/working/.opencode-env` | Exported env vars (mode `0600`, via `BASH_ENV`) | ✅ |
-| `/root/.config`, `/root/.local`, … | Symlinks into the paths above | n/a (recreated) |
-| `/tmp/npm-cache`, `/tmp/pip-cache` | Package caches | ❌ (ephemeral) |
-
----
-
-## 🛡️ Security Posture
-
-- **Secrets never touch stdout.** Credentials live under `/kaggle/working/.opencode` with `0600` permissions; the script only exports variable *names*, never values, into logs.
-- **Atomic config writes.** `opencode.json` is written to a temp file and `os.replace`d — a crash mid-write can't corrupt it, and a malformed existing file is backed up to `.bak` first.
-- **`oc-setup.sh` is append-only.** Global setup functions are added, never overwritten, so your environment can't be silently reset.
-- **Single-use pairing URL.** The `/auth/connect/` link is generated per request via `newremote()`; old pairings die with the service.
-
----
-
-## ❓ FAQ
+Real captures from a mobile viewport (390×664 and 488×830). Click a thumbnail to open the full-size image; all 77 are unique — no duplicates.
 
 <details>
-<summary><b>Does this work on Google Colab?</b></summary>
+<summary><b>Pairing, model &amp; project setup</b> (25)</summary>
 
-The script hard-codes Kaggle Paths (`/kaggle/working`) and Kaggle-specific env (`BASH_ENV` wiring). It runs on Colab only if you recreate those directory layouts — designed for Kaggle first.
+<table>
+<tr><td align="center"><a href="assets/oc-01-landing.png"><img src="assets/oc-01-landing.png" width="110" alt="landing"></a><br><sub>landing</sub></td><td align="center"><a href="assets/oc-02-model-picker.png"><img src="assets/oc-02-model-picker.png" width="110" alt="model picker"></a><br><sub>model picker</sub></td><td align="center"><a href="assets/oc-03-deepseek-search.png"><img src="assets/oc-03-deepseek-search.png" width="110" alt="deepseek search"></a><br><sub>deepseek search</sub></td><td align="center"><a href="assets/oc-04-model-selected.png"><img src="assets/oc-04-model-selected.png" width="110" alt="model selected"></a><br><sub>model selected</sub></td><td align="center"><a href="assets/oc-05-picker-open.png"><img src="assets/oc-05-picker-open.png" width="110" alt="picker open"></a><br><sub>picker open</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-06-scroll1.png"><img src="assets/oc-06-scroll1.png" width="110" alt="scroll1"></a><br><sub>scroll1</sub></td><td align="center"><a href="assets/oc-08-free-search.png"><img src="assets/oc-08-free-search.png" width="110" alt="free search"></a><br><sub>free search</sub></td><td align="center"><a href="assets/oc-09-touch-scroll.png"><img src="assets/oc-09-touch-scroll.png" width="110" alt="touch scroll"></a><br><sub>touch scroll</sub></td><td align="center"><a href="assets/oc-12-sheet-closed.png"><img src="assets/oc-12-sheet-closed.png" width="110" alt="sheet closed"></a><br><sub>sheet closed</sub></td><td align="center"><a href="assets/oc-13-prompt-typed.png"><img src="assets/oc-13-prompt-typed.png" width="110" alt="prompt typed"></a><br><sub>prompt typed</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-14-prompt-fixed.png"><img src="assets/oc-14-prompt-fixed.png" width="110" alt="prompt fixed"></a><br><sub>prompt fixed</sub></td><td align="center"><a href="assets/oc-16-zoomed.png"><img src="assets/oc-16-zoomed.png" width="110" alt="zoomed"></a><br><sub>zoomed</sub></td><td align="center"><a href="assets/oc-17-sent.png"><img src="assets/oc-17-sent.png" width="110" alt="sent"></a><br><sub>sent</sub></td><td align="center"><a href="assets/oc-19-project-picker.png"><img src="assets/oc-19-project-picker.png" width="110" alt="project picker"></a><br><sub>project picker</sub></td><td align="center"><a href="assets/oc-20-project-picker.png"><img src="assets/oc-20-project-picker.png" width="110" alt="project picker"></a><br><sub>project picker</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-21-add-project.png"><img src="assets/oc-21-add-project.png" width="110" alt="add project"></a><br><sub>add project</sub></td><td align="center"><a href="assets/oc-22-path-typed.png"><img src="assets/oc-22-path-typed.png" width="110" alt="path typed"></a><br><sub>path typed</sub></td><td align="center"><a href="assets/oc-23-path-entered.png"><img src="assets/oc-23-path-entered.png" width="110" alt="path entered"></a><br><sub>path entered</sub></td><td align="center"><a href="assets/oc-24-path-fixed.png"><img src="assets/oc-24-path-fixed.png" width="110" alt="path fixed"></a><br><sub>path fixed</sub></td><td align="center"><a href="assets/oc-25-path-loaded.png"><img src="assets/oc-25-path-loaded.png" width="110" alt="path loaded"></a><br><sub>path loaded</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-26-project-selected.png"><img src="assets/oc-26-project-selected.png" width="110" alt="project selected"></a><br><sub>project selected</sub></td><td align="center"><a href="assets/oc-27-prompt-final.png"><img src="assets/oc-27-prompt-final.png" width="110" alt="prompt final"></a><br><sub>prompt final</sub></td><td align="center"><a href="assets/oc-28-sent.png"><img src="assets/oc-28-sent.png" width="110" alt="sent"></a><br><sub>sent</sub></td><td align="center"><a href="assets/oc-29-progress.png"><img src="assets/oc-29-progress.png" width="110" alt="progress"></a><br><sub>progress</sub></td><td align="center"><a href="assets/oc-30-progress.png"><img src="assets/oc-30-progress.png" width="110" alt="progress"></a><br><sub>progress</sub></td></tr>
+</table>
 </details>
 
 <details>
-<summary><b>Why reinstall <code>@opencode/cli</code> every run?</b></summary>
+<summary><b>Session: changes, files, terminal, context &amp; extensions</b> (22)</summary>
 
-The VM is ephemeral; a fresh global install guarantees a clean, known-good CLI version and resets any daily quota state. Config and auth live in persistent dirs, so nothing is lost.
+<table>
+<tr><td align="center"><a href="assets/oc-31-changes.png"><img src="assets/oc-31-changes.png" width="110" alt="changes"></a><br><sub>changes</sub></td><td align="center"><a href="assets/oc-32-git-dropdown.png"><img src="assets/oc-32-git-dropdown.png" width="110" alt="git dropdown"></a><br><sub>git dropdown</sub></td><td align="center"><a href="assets/oc-33-last-turn-changes.png"><img src="assets/oc-33-last-turn-changes.png" width="110" alt="last turn changes"></a><br><sub>last turn changes</sub></td><td align="center"><a href="assets/oc-34-more.png"><img src="assets/oc-34-more.png" width="110" alt="more"></a><br><sub>more</sub></td><td align="center"><a href="assets/oc-35-files.png"><img src="assets/oc-35-files.png" width="110" alt="files"></a><br><sub>files</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-38-more-native.png"><img src="assets/oc-38-more-native.png" width="110" alt="more native"></a><br><sub>more native</sub></td><td align="center"><a href="assets/oc-39-files.png"><img src="assets/oc-39-files.png" width="110" alt="files"></a><br><sub>files</sub></td><td align="center"><a href="assets/oc-40-file-index.png"><img src="assets/oc-40-file-index.png" width="110" alt="file index"></a><br><sub>file index</sub></td><td align="center"><a href="assets/oc-42-file-source-toggle.png"><img src="assets/oc-42-file-source-toggle.png" width="110" alt="file source toggle"></a><br><sub>file source toggle</sub></td><td align="center"><a href="assets/oc-43-more-menu.png"><img src="assets/oc-43-more-menu.png" width="110" alt="more menu"></a><br><sub>more menu</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-44-terminal.png"><img src="assets/oc-44-terminal.png" width="110" alt="terminal"></a><br><sub>terminal</sub></td><td align="center"><a href="assets/oc-45-terminal-ls.png"><img src="assets/oc-45-terminal-ls.png" width="110" alt="terminal ls"></a><br><sub>terminal ls</sub></td><td align="center"><a href="assets/oc-46-more-from-terminal.png"><img src="assets/oc-46-more-from-terminal.png" width="110" alt="more from terminal"></a><br><sub>more from terminal</sub></td><td align="center"><a href="assets/oc-47-context.png"><img src="assets/oc-47-context.png" width="110" alt="context"></a><br><sub>context</sub></td><td align="center"><a href="assets/oc-48-more-from-context.png"><img src="assets/oc-48-more-from-context.png" width="110" alt="more from context"></a><br><sub>more from context</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-49-session-details.png"><img src="assets/oc-49-session-details.png" width="110" alt="session details"></a><br><sub>session details</sub></td><td align="center"><a href="assets/oc-50-mcp.png"><img src="assets/oc-50-mcp.png" width="110" alt="mcp"></a><br><sub>mcp</sub></td><td align="center"><a href="assets/oc-51-back-to-extensions.png"><img src="assets/oc-51-back-to-extensions.png" width="110" alt="back to extensions"></a><br><sub>back to extensions</sub></td><td align="center"><a href="assets/oc-52-plugins.png"><img src="assets/oc-52-plugins.png" width="110" alt="plugins"></a><br><sub>plugins</sub></td><td align="center"><a href="assets/oc-53-skills.png"><img src="assets/oc-53-skills.png" width="110" alt="skills"></a><br><sub>skills</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-54-skills.png"><img src="assets/oc-54-skills.png" width="110" alt="skills"></a><br><sub>skills</sub></td><td align="center"><a href="assets/oc-55-header-menu.png"><img src="assets/oc-55-header-menu.png" width="110" alt="header menu"></a><br><sub>header menu</sub></td><td></td><td></td><td></td></tr>
+</table>
 </details>
 
 <details>
-<summary><b>What is the <code>OCMobile/&lt;timestamp&gt;</code> folder?</b></summary>
+<summary><b>Settings</b> (25)</summary>
 
-The workspace for this session, named by IST time of creation (e.g. `1712260443PM` → 17 Dec 2026, 04:43 PM). Each bootstrap run creates a new one, so parallel or repeated sessions never overwrite each other.
+<table>
+<tr><td align="center"><a href="assets/oc-56-settings.png"><img src="assets/oc-56-settings.png" width="110" alt="settings"></a><br><sub>settings</sub></td><td align="center"><a href="assets/oc-57-settings-scroll1.png"><img src="assets/oc-57-settings-scroll1.png" width="110" alt="scroll1"></a><br><sub>scroll1</sub></td><td align="center"><a href="assets/oc-58-settings-scroll2.png"><img src="assets/oc-58-settings-scroll2.png" width="110" alt="scroll2"></a><br><sub>scroll2</sub></td><td align="center"><a href="assets/oc-59-settings-scroll3.png"><img src="assets/oc-59-settings-scroll3.png" width="110" alt="scroll3"></a><br><sub>scroll3</sub></td><td align="center"><a href="assets/oc-60-settings-scroll4.png"><img src="assets/oc-60-settings-scroll4.png" width="110" alt="scroll4"></a><br><sub>scroll4</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-61-settings-scroll5.png"><img src="assets/oc-61-settings-scroll5.png" width="110" alt="scroll5"></a><br><sub>scroll5</sub></td><td align="center"><a href="assets/oc-62-settings-scroll6.png"><img src="assets/oc-62-settings-scroll6.png" width="110" alt="scroll6"></a><br><sub>scroll6</sub></td><td align="center"><a href="assets/oc-63-settings-dropdown.png"><img src="assets/oc-63-settings-dropdown.png" width="110" alt="dropdown"></a><br><sub>dropdown</sub></td><td align="center"><a href="assets/oc-65-dropdown-open.png"><img src="assets/oc-65-dropdown-open.png" width="110" alt="dropdown open"></a><br><sub>dropdown open</sub></td><td align="center"><a href="assets/oc-66-settings-appearance.png"><img src="assets/oc-66-settings-appearance.png" width="110" alt="appearance"></a><br><sub>appearance</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-67-settings-appearance-scroll.png"><img src="assets/oc-67-settings-appearance-scroll.png" width="110" alt="appearance scroll"></a><br><sub>appearance scroll</sub></td><td align="center"><a href="assets/oc-68-settings-about.png"><img src="assets/oc-68-settings-about.png" width="110" alt="about"></a><br><sub>about</sub></td><td align="center"><a href="assets/oc-68-settings-experimental.png"><img src="assets/oc-68-settings-experimental.png" width="110" alt="experimental"></a><br><sub>experimental</sub></td><td align="center"><a href="assets/oc-68-settings-extensions.png"><img src="assets/oc-68-settings-extensions.png" width="110" alt="extensions"></a><br><sub>extensions</sub></td><td align="center"><a href="assets/oc-68-settings-models.png"><img src="assets/oc-68-settings-models.png" width="110" alt="models"></a><br><sub>models</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-68-settings-projects.png"><img src="assets/oc-68-settings-projects.png" width="110" alt="projects"></a><br><sub>projects</sub></td><td align="center"><a href="assets/oc-68-settings-providers.png"><img src="assets/oc-68-settings-providers.png" width="110" alt="providers"></a><br><sub>providers</sub></td><td align="center"><a href="assets/oc-68-settings-server.png"><img src="assets/oc-68-settings-server.png" width="110" alt="server"></a><br><sub>server</sub></td><td align="center"><a href="assets/oc-68-settings-worktrees.png"><img src="assets/oc-68-settings-worktrees.png" width="110" alt="worktrees"></a><br><sub>worktrees</sub></td><td align="center"><a href="assets/oc-70-settings-extensions-skills.png"><img src="assets/oc-70-settings-extensions-skills.png" width="110" alt="extensions skills"></a><br><sub>extensions skills</sub></td></tr>
+<tr><td align="center"><a href="assets/oc-71-about-dropdown.png"><img src="assets/oc-71-about-dropdown.png" width="110" alt="about dropdown"></a><br><sub>about dropdown</sub></td><td align="center"><a href="assets/oc-72-settings-extensions.png"><img src="assets/oc-72-settings-extensions.png" width="110" alt="extensions"></a><br><sub>extensions</sub></td><td align="center"><a href="assets/oc-74-escape.png"><img src="assets/oc-74-escape.png" width="110" alt="escape"></a><br><sub>escape</sub></td><td align="center"><a href="assets/oc-settings-notifications.png"><img src="assets/oc-settings-notifications.png" width="110" alt="notifications"></a><br><sub>notifications</sub></td><td align="center"><a href="assets/oc-settings-shortcuts.png"><img src="assets/oc-settings-shortcuts.png" width="110" alt="shortcuts"></a><br><sub>shortcuts</sub></td></tr>
+</table>
 </details>
 
 <details>
-<summary><b>How do I get a new pairing link?</b></summary>
+<summary><b>Built app &amp; timer test</b> (5)</summary>
 
-Call `newremote()` in any notebook cell — it spawns a fresh `opencode pair --remote` and prints the URL.
+<table>
+<tr><td align="center"><a href="assets/oc-76-pomodoro-initial.png"><img src="assets/oc-76-pomodoro-initial.png" width="110" alt="pomodoro initial"></a><br><sub>pomodoro initial</sub></td><td align="center"><a href="assets/oc-77-pomodoro-running.png"><img src="assets/oc-77-pomodoro-running.png" width="110" alt="pomodoro running"></a><br><sub>pomodoro running</sub></td><td align="center"><a href="assets/oc-78-pomodoro-paused.png"><img src="assets/oc-78-pomodoro-paused.png" width="110" alt="pomodoro paused"></a><br><sub>pomodoro paused</sub></td><td align="center"><a href="assets/oc-79-pomodoro-reset.png"><img src="assets/oc-79-pomodoro-reset.png" width="110" alt="pomodoro reset"></a><br><sub>pomodoro reset</sub></td><td align="center"><a href="assets/oc-diag1.png"><img src="assets/oc-diag1.png" width="110" alt="diag1"></a><br><sub>diag1</sub></td></tr>
+</table>
 </details>
-
----
 
 ## 📚 Documentation
 
-| Document | Audience | Contents |
-|----------|----------|----------|
-| **README.md** (this file) | Everyone | Overview, quick start, features, FAQ |
-| **[TECHNICAL.md](TECHNICAL.md)** | Developers & operators | Architecture internals, env wiring, function reference, security model, troubleshooting |
-
----
-
-<div align="center">
-
-**Part of the [kushalkumarj2006](https://github.com/kushalkumarj2006) AI-tooling collection** — free-tier compute, self-hosted agents, zero paid dependencies.
-
-</div>
+| Document | Contents |
+|----------|----------|
+| **[TECHNICAL.md](TECHNICAL.md)** | Architecture, internals, env wiring, function reference, troubleshooting |
+| **[RECREATE.md](RECREATE.md)** | Step-by-step recreation of the full E2E run with exact code, coordinates, and URLs |
