@@ -4,7 +4,7 @@
 
 **Self-hosted [OpenCode](https://opencode.ai) AI coding agent on free notebook compute — paired to your phone in one link.**
 
-*Run a full OpenCode server on Kaggle. Connect from any phone browser. No app install, no paid servers, no third-party rendering.*
+*Run a full OpenCode server on Kaggle. Connect from any phone browser — no app install, no paid servers.*
 
 [🚀 Quick Start](#-quick-start) · [🧠 How It Works](#-how-it-works) · [📚 Technical Deep-Dive](TECHNICAL.md) · [❓ FAQ](#-faq)
 
@@ -36,29 +36,37 @@
 - **🔄 Self-updating configs** — `RULES.md` and `HANDOFF_TEMPLATE.md` are pulled from this repo on every run; `opencode.json` is merged atomically with a `.bak` safety copy.
 - **🔐 Credential hygiene** — env files written `0600`, secrets never echoed to output, global setup delegated to `oc-setup.sh` with an append-only contract.
 - **📊 Clean output** — live status line in Kaggle/Jupyter (via `IPython.display`), progress bar when `tqdm` is present, plain stdout otherwise.
-- **🚫 Zero third-party assets** — this README uses only native Markdown, emoji, and Mermaid diagrams. No badge services, no icon CDNs, nothing that can 404 or get rate-limited.
 
 ---
 
 ## 🚀 Quick Start
 
-### 1. Open a Kaggle notebook
+### 1. Configure the notebook
 
-Enable **Internet** and **Persist variables / Kaggle Paths** (writes go to `/kaggle/working`).
+In the notebook editor sidebar:
+
+| Setting | Required value | Why |
+|---------|----------------|-----|
+| **Internet** | ✅ On | Downloads the bootstrap and the OpenCode CLI |
+| **Persistence** | ✅ **Files** (or **Files & Variables**) | `/kaggle/working` must survive so config, sessions, and credentials persist |
+
+> ⚠️ **New Kaggle accounts:** turning on Internet may require **phone number verification**. Each phone number can only be verified **once** — verify on the account you intend to keep using.
 
 ### 2. Run the bootstrap
 
-In a cell:
+Paste this into a cell and run it:
 
 ```python
-%load https://raw.githubusercontent.com/kushalkumarj2006/OpenCode-mobile-web/refs/heads/main/main.py
+import urllib.request, time
+exec(urllib.request.urlopen("https://raw.githubusercontent.com/kushalkumarj2006/OpenCode-mobile-web/main/main.py", timeout=30).read())
+for _ in range(12*3600): time.sleep(1)
 ```
 
-then run the cell (or paste `main.py` into a cell and execute). Everything happens automatically.
+The first line fetches and executes `main.py` — all seven setup steps run automatically. The sleep loop then keeps the notebook (and the OpenCode server) alive for up to **12 hours**.
 
 ### 3. Grab your link
 
-The cell finishes with:
+While the cell is running, the summary block is printed:
 
 ```text
 ----------------------------------------
@@ -184,12 +192,6 @@ The VM is ephemeral; a fresh global install guarantees a clean, known-good CLI v
 <summary><b>What is the <code>OCMobile/&lt;timestamp&gt;</code> folder?</b></summary>
 
 The workspace for this session, named by IST time of creation (e.g. `1712260443PM` → 17 Dec 2026, 04:43 PM). Each bootstrap run creates a new one, so parallel or repeated sessions never overwrite each other.
-</details>
-
-<details>
-<summary><b>Are there any images or external services in the docs?</b></summary>
-
-No. Every diagram is Mermaid (rendered natively by GitHub), and all styling is emoji + tables. If a CDN ever dies, this README still renders perfectly.
 </details>
 
 <details>
