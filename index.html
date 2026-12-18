@@ -306,21 +306,23 @@ async function resolveUser(){
   throw new Error("Could not read your Kaggle account with this key.");
 }
 
-// Find the slug for the current notebook name (saved link first, then title search).
+// Find the slug for the current notebook name (saved link first, then Kaggle search).
 let slugCache = "";
+function matchTitle(r, name){
+  for(const k of (r && r.kernels) || []){
+    if(k && k.title === name && k.ref && k.ref.includes("/")) return k.ref.split("/").slice(1).join("/");
+  }
+  return "";
+}
 async function findSlug(){
   const name = getName();
   const l = getLinks()[name];
   if(l && l.slug) return l.slug;
   if(slugCache) return slugCache;
   try{
-    const r = await api("ListKernels", { group:"PROFILE", pageSize:50 }, 20000);
-    for(const k of (r && r.kernels) || []){
-      if(k && k.title === name && k.ref && k.ref.includes("/")){
-        slugCache = k.ref.split("/").slice(1).join("/");
-        return slugCache;
-      }
-    }
+    let found = matchTitle(await api("ListKernels", { group:"PROFILE", search:name, pageSize:20 }, 20000), name);
+    if(!found) found = matchTitle(await api("ListKernels", { group:"PROFILE", pageSize:50 }, 20000), name);
+    if(found){ slugCache = found; return slugCache; }
   }catch(_){}
   return "";
 }
@@ -372,14 +374,28 @@ async function start(){
       }
     }
 
-    setMsg("Creating your notebook on Kaggle…");
-    const push = await api("SaveKernel", {
-      newTitle: getName(),
+    // Existing notebook → push a new VERSION via its slug (a title-only push
+    // would fail with 409 "title already in use"). New name → create by title.
+    const base = {
       text: JSON.stringify(buildNotebook()),
       language:"python", kernelType:"notebook",
       isPrivate:true, enableInternet:true,
       kernelExecutionType:"SAVE_AND_RUN_ALL",
-    }, 60000);
+    };
+    setMsg(known ? "Starting your notebook…" : "Creating your notebook on Kaggle…");
+    let push;
+    if(known){
+      push = await api("SaveKernel", Object.assign({ slug: user + "/" + known }, base), 60000);
+    } else {
+      try{
+        push = await api("SaveKernel", Object.assign({ newTitle: getName() }, base), 60000);
+      }catch(e409){
+        if(e409.status !== 409) throw e409;
+        const s2 = await findSlug();          // title exists but lookup missed it
+        if(!s2) throw e409;
+        push = await api("SaveKernel", Object.assign({ slug: user + "/" + s2 }, base), 60000);
+      }
+    }
     const p = parseKernelUrl(push.url, push.ref);
     if(!p.slug) throw new Error("Kaggle created the notebook but its address was unclear.");
     S.user = p.user || user; S.slug = p.slug; S.kernelId = push.kernelId || null;
@@ -647,7 +663,7 @@ async function boot(){
       if(l){ showLink(l.url); setMsg("Your session is still running.", "ok"); }
       else setMsg("Your session is running, but this browser never saw its link. Watch the logs below for it.", "warn");
     } else if(st === "COMPLETE" || st === "ERROR"){
-      setMsg("Last run finished. Press Start session to run it again — your notebook and its files on Kaggle are kept.", "warn");
+      setMsg("Last run finished. Press Start session to run it again — the notebook is kept on Kaggle.", "warn");
     } else {
       setMsg("Not running. Press Start session.");
     }
