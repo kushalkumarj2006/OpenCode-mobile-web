@@ -125,6 +125,7 @@
       <div class="btnrow">
         <button class="btn" id="copyBtn">Copy link</button>
         <a class="btn green" id="openBtn" target="_blank" rel="noopener">Open OpenCode</a>
+        <button class="btn" id="newLinkBtn" hidden>New link</button>
       </div>
       <div style="font-size:12px;color:var(--mut);margin-top:8px">Your OpenCode chats stay alive while this session runs — come back anytime to find your link. When you stop the session, your state is saved and restored automatically on the next run.</div>
     </div>
@@ -171,14 +172,151 @@ const LS_TOKEN = "ocl_token", LS_NAME = "ocl_name", LS_LINKS = "ocl_links";
 const LINK_RE  = /https?:\/\/\S+\/auth\/connect\/\S+/;
 const STATUS_MS = 4000;
 
-// Cell 1 — bootstrap. Cell 2 — keep-alive. (Two cells, as required.)
+// Cell 1 — bootstrap (runs main.py from GitHub, untouched).
 const CELL1 =
   'import urllib.request\n' +
   'exec(urllib.request.urlopen("' + BOOTSTRAP_URL + '", timeout=30).read())\n';
-const CELL2 =
-  'import time\n' +
-  'for _ in range(12 * 3600):\n' +
-  '    time.sleep(1)\n';
+
+// Cell 3 — control server AND keep-alive in one: a token-gated FastAPI app on
+// port 8765, exposed via opentunnel (URL printed as OTUNNEL-URL for the site).
+// /newlink mints a fresh OpenCode pairing link; /stop ends the cell gracefully
+// (SIGINT → uvicorn shutdown → cell returns → ALL cells done → session
+// COMPLETE → Kaggle persists files → the site archives state). If the control
+// stack fails, it falls back to a plain 12h sleep keep-alive.
+const CELL_CONTROL =
+  'import os, re, secrets, subprocess, sys, threading, time\n' +
+  '\n' +
+  'def _sh(cmd, timeout=900):\n' +
+  '    try:\n' +
+  '        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)\n' +
+  '        return p.returncode, (p.stdout or "") + (p.stderr or "")\n' +
+  '    except Exception as e:\n' +
+  '        return -1, str(e)\n' +
+  '\n' +
+  'CONTROL_TOKEN = secrets.token_hex(12)\n' +
+  'PORT = 8765\n' +
+  '_T0 = time.time()\n' +
+  '_STOP = threading.Event()\n' +
+  'server = None\n' +
+  'try:\n' +
+  '    print("CONTROL-SETUP: installing fastapi, uvicorn, opentunnel ...", flush=True)\n' +
+  '    _sh("pip install -q fastapi uvicorn")\n' +
+  '    try:\n' +
+  '        import fastapi, uvicorn\n' +
+  '    except Exception:\n' +
+  '        _sh("python3 -m pip install -q fastapi uvicorn")\n' +
+  '        try:\n' +
+  '            import fastapi, uvicorn\n' +
+  '        except Exception:\n' +
+  '            _sh("pip install -q --break-system-packages fastapi uvicorn")\n' +
+  '    _sh("npm install -g --prefix /tmp/ot-node opentunnel")\n' +
+  '    os.environ["PATH"] = "/tmp/ot-node/bin:" + os.environ.get("PATH", "")\n' +
+  '    print("CONTROL-TOKEN: " + CONTROL_TOKEN, flush=True)\n' +
+  '    rc, out = _sh("opentunnel route add %d" % PORT, timeout=180)\n' +
+  '    m = re.search(r"https://[A-Za-z0-9.-]+\\.opentunnel\\.xyz", out)\n' +
+  '    if not m:\n' +
+  '        raise RuntimeError("opentunnel route failed: " + out[-200:])\n' +
+  '    print("OTUNNEL-URL: " + m.group(0), flush=True)\n' +
+  '\n' +
+  '    from fastapi import FastAPI, Request\n' +
+  '    from fastapi.responses import JSONResponse\n' +
+  '    import uvicorn\n' +
+  '\n' +
+  '    app = FastAPI()\n' +
+  '\n' +
+  '    def _ok(request):\n' +
+  '        return request.headers.get("x-control-token") == CONTROL_TOKEN\n' +
+  '\n' +
+  '    @app.middleware("http")\n' +
+  '    async def _cors(request, call_next):\n' +
+  '        if request.method == "OPTIONS":\n' +
+  '            return JSONResponse({"ok": True}, status_code=200, headers={\n' +
+  '                "Access-Control-Allow-Origin": "*",\n' +
+  '                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",\n' +
+  '                "Access-Control-Allow-Headers": "Content-Type, X-Control-Token",\n' +
+  '                "Access-Control-Max-Age": "86400"})\n' +
+  '        resp = await call_next(request)\n' +
+  '        resp.headers["Access-Control-Allow-Origin"] = "*"\n' +
+  '        return resp\n' +
+  '\n' +
+  '    @app.get("/status")\n' +
+  '    def get_status(request: Request):\n' +
+  '        if not _ok(request): return JSONResponse({"ok": False}, status_code=401)\n' +
+  '        return {"ok": True, "uptime": round(time.time() - _T0, 1)}\n' +
+  '\n' +
+  '    @app.post("/newlink")\n' +
+  '    def newlink(request: Request):\n' +
+  '        if not _ok(request): return JSONResponse({"ok": False}, status_code=401)\n' +
+  '        import pty, select\n' +
+  '        env = os.environ.copy()\n' +
+  '        env.setdefault("XDG_CONFIG_HOME", "/kaggle/working/.config")\n' +
+  '        env.setdefault("XDG_DATA_HOME", "/kaggle/working/.local/share")\n' +
+  '        env.setdefault("XDG_STATE_HOME", "/kaggle/working/.local/state")\n' +
+  '        env.setdefault("OPENCODE_CONFIG_DIR", "/kaggle/working/.config/opencode")\n' +
+  '        master_fd, slave_fd = pty.openpty()\n' +
+  '        proc = subprocess.Popen(["opencode", "pair", "--remote", "--yes"],\n' +
+  '            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env, close_fds=True)\n' +
+  '        os.close(slave_fd)\n' +
+  '        ANSI = re.compile(r"\\x1B\\[[0-9;?]*[A-Za-z]|\\r")\n' +
+  '        URLRE = re.compile(r"https://\\S+/auth/connect/\\S+")\n' +
+  '        url, raw, t0 = "", "", time.time()\n' +
+  '        try:\n' +
+  '            while time.time() - t0 < 60:\n' +
+  '                rdy, _, _ = select.select([master_fd], [], [], 0.5)\n' +
+  '                if rdy:\n' +
+  '                    try: chunk = os.read(master_fd, 4096).decode("utf-8", "replace")\n' +
+  '                    except OSError: chunk = ""\n' +
+  '                    if chunk:\n' +
+  '                        raw += chunk\n' +
+  '                        mm = URLRE.search(ANSI.sub("", raw))\n' +
+  '                        if mm: url = mm.group(0); break\n' +
+  '                if proc.poll() is not None: break\n' +
+  '        finally:\n' +
+  '            try: os.close(master_fd)\n' +
+  '            except OSError: pass\n' +
+  '        if not url:\n' +
+  '            try: proc.kill()\n' +
+  '            except Exception: pass\n' +
+  '        if url:\n' +
+  '            print("NEWLINK-URL: " + url, flush=True)\n' +
+  '            return {"ok": True, "url": url}\n' +
+  '        return {"ok": False, "error": "no pairing URL within 60s"}\n' +
+  '\n' +
+  '    @app.post("/stop")\n' +
+  '    def stop(request: Request):\n' +
+  '        if not _ok(request): return JSONResponse({"ok": False}, status_code=401)\n' +
+  '        print("STOP-ACK", flush=True)\n' +
+  '        def _die():\n' +
+  '            time.sleep(1.0)\n' +
+  '            try:\n' +
+  '                subprocess.run("opencode service stop >/dev/null 2>&1 ; opentunnel down >/dev/null 2>&1", shell=True, timeout=30)\n' +
+  '            except Exception:\n' +
+  '                pass\n' +
+  '            try:\n' +
+  '                if server is not None: server.should_exit = True\n' +
+  '            except Exception:\n' +
+  '                pass\n' +
+  '            _STOP.set()   # main loop exits → cell RETURNS → all cells done → session COMPLETE\n' +
+  '        threading.Timer(0.3, _die).start()\n' +
+  '        return {"ok": True}\n' +
+  '\n' +
+  '    cfg = uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning")\n' +
+  '    server = uvicorn.Server(cfg)\n' +
+  '    def _serve():\n' +
+  '        try:\n' +
+  '            server.run()\n' +
+  '        except Exception as e:\n' +
+  '            print("CONTROL-SERVER-ERR:", repr(e), flush=True)\n' +
+  '    threading.Thread(target=_serve, daemon=True).start()\n' +
+  '    time.sleep(3)\n' +
+  '    print("CONTROL-READY", flush=True)\n' +
+  '\n' +
+  '    while not _STOP.is_set():\n' +
+  '        time.sleep(1)          # keep-alive: the cell stays alive while the server runs\n' +
+  '    print("CONTROL-STOPPED", flush=True)\n' +
+  'except Exception as e:\n' +
+  '    print("CONTROL-ERROR:", repr(e), flush=True)\n' +
+  '    time.sleep(12 * 3600)   # fallback keep-alive: session (and OpenCode) stay up\n';
 
 // ── Dataset bridge: OpenCode state survives between runs via a private
 //    Kaggle dataset ("opencode-state"). The notebook gets a restore cell that
@@ -234,6 +372,13 @@ const NOISE = [
   /_validate\(nbdict/,
   /frozen modules are being used/,
   /Debugging will proceed/,
+  /^CONTROL-SETUP:/,
+  /^CONTROL-TOKEN:/,
+  /^OTUNNEL-URL:/,
+  /^NEWLINK-URL:/,
+  /^STOP-ACK/,
+  /^CONTROL-READY/,
+  /^CONTROL-STOPPED/,
 ];
 function cleanLog(text){
   const lines = String(text).split("\n").filter(l => !NOISE.some(re => re.test(l)));
@@ -247,6 +392,7 @@ const S = {
   user:"", slug:"", kernelId:null, kaggleUrl:"",
   status:"", running:false, watching:false, startedAt:0,
   link:"", logRaw:"", autoScroll:true,
+  ctrlUrl:"", ctrlToken:"", ctrlErrorShown:false,
   sseCtrl:null, sseRetries:0, statusTimer:null, listTimer:null,
 };
 const $ = id => document.getElementById(id);
@@ -255,6 +401,7 @@ const E = {
   setupForm:$("setupForm"), setupDone:$("setupDone"), setupMsg:$("setupMsg"), doneName:$("doneName"),
   dot:$("dot"), statusText:$("statusText"), bar:$("bar"), barFill:$("barFill"),
   linkBox:$("linkBox"), linkUrl:$("linkUrl"), copyBtn:$("copyBtn"), openBtn:$("openBtn"),
+  newLinkBtn:$("newLinkBtn"),
   startBtn:$("startBtn"), stopBtn:$("stopBtn"), sessionMsg:$("sessionMsg"),
   sessList:$("sessList"), refreshBtn:$("refreshBtn"),
   logs:$("logs"), scrollBtn:$("scrollBtn"),
@@ -263,10 +410,11 @@ const E = {
 function getToken(){ return (E.apiKey.value || localStorage.getItem(LS_TOKEN) || "").trim(); }
 function getName(){ return (E.nbName.value || localStorage.getItem(LS_NAME) || "").trim(); }
 function getLinks(){ try{ return JSON.parse(localStorage.getItem(LS_LINKS) || "{}"); }catch(_){ return {}; } }
-function saveLink(url){
-  const name = getName(); if(!name || !url) return;
+function saveLink(url, extra){
+  const name = getName(); if(!name) return;
   const links = getLinks();
-  links[name] = { url, slug:S.slug, at:Date.now() };
+  const cur = links[name] || {};
+  links[name] = Object.assign(cur, url ? { url } : {}, { slug:S.slug, at:Date.now() }, extra || {});
   localStorage.setItem(LS_LINKS, JSON.stringify(links));
 }
 function savedLink(){ const l = getLinks()[getName()]; return l && l.url ? l : null; }
@@ -552,18 +700,22 @@ async function archiveState(user, slug){
   }catch(e){ return { ok:false, reason:e.message || "archive failed" }; }
 }
 
+// Kaggle keeps writing output files for a few seconds after COMPLETE; give it
+// time before snapshotting. (Harness shortens this.)
+let ARCHIVE_SETTLE_MS = 15000;
 let archiving = false;
 async function archiveIfPending(note){
   if(archiving || !S.slug || !pendingFor(S.slug)) return;
   archiving = true;
   setMsg("Saving your OpenCode state…");
+  await sleep(ARCHIVE_SETTLE_MS);
   const a = await archiveState(S.user, S.slug);
   archiving = false;
   if(a.ok){
     setMsg("OpenCode state saved (" + Math.max(1, Math.round(a.bytes/1024)) + " KB) — the next run restores it automatically.", "ok");
   } else {
-    clearPending();
-    setMsg("Session state was not saved: " + (a.reason || "unknown error") + ".", "warn");
+    // Keep pending so the next visit/Start retries (files may still be saving).
+    setMsg("State not saved yet (" + (a.reason || "unknown") + ") — will retry automatically.", "warn");
   }
 }
 
@@ -645,7 +797,7 @@ function setStatus(dotClass, text){ E.dot.className = "dot" + (dotClass ? " " + 
 function buildNotebook(user){
   const cell = (src, id) => ({ cell_type:"code", execution_count:null, id, metadata:{}, outputs:[], source:src });
   return {
-    cells:[ cell(restoreCell(user), "restore"), cell(CELL1, "bootstrap"), cell(CELL2, "keepalive") ],
+    cells:[ cell(restoreCell(user), "restore"), cell(CELL1, "bootstrap"), cell(CELL_CONTROL, "control") ],
     metadata:{ kernelspec:{ display_name:"Python 3", language:"python", name:"python3" },
                language_info:{ name:"python", version:"3.10" } },
     nbformat:4, nbformat_minor:5,
@@ -669,7 +821,10 @@ async function start(){
       if(st && ["QUEUED","RUNNING","NEW_SCRIPT"].includes(st)){
         attach(known, null, "This notebook is already running.");
         const l = savedLink();
-        if(l) showLink(l.url);
+        if(l){
+          showLink(l.url);
+          if(l.ctrlUrl){ S.ctrlUrl = l.ctrlUrl; S.ctrlToken = l.ctrlToken || ""; updateCtrlUi(); }
+        }
         refreshList();
         return;
       }
@@ -723,6 +878,12 @@ async function start(){
     S.kaggleUrl = push.url || ("https://www.kaggle.com/code/" + S.user + "/" + S.slug);
     slugCache = S.slug;
     setPending(S.slug);
+    // New run → new control server (new tunnel URL + token). Old ones are dead.
+    S.ctrlUrl = ""; S.ctrlToken = ""; S.ctrlErrorShown = false;
+    const _links = getLinks();
+    if(_links[getName()]){ delete _links[getName()].ctrlUrl; delete _links[getName()].ctrlToken;
+      localStorage.setItem(LS_LINKS, JSON.stringify(_links)); }
+    updateCtrlUi();
 
     if(push.invalidDatasetSources && push.invalidDatasetSources.length && localStorage.getItem(dsKey(S.user))){
       setMsg("Note: your saved-state dataset did not attach to this run — OpenCode will start fresh. Try Start again in a minute.", "warn");
@@ -786,13 +947,15 @@ async function statusTick(){
     E.barFill.style.width = S.link ? "100%" : "45%";
   } else if(st === "COMPLETE"){
     E.bar.classList.remove("busy");
-    if(S.link){ setStatus("ok", "Ready — your link is above."); E.barFill.style.width = "100%"; }
-    else { setStatus("", "Finished."); E.barFill.style.width = "100%"; }
+    setStatus("", "Finished.");
+    E.barFill.style.width = "100%";
+    hideLink();
     stopWatching(); E.stopBtn.disabled = true;
     archiveIfPending();
   } else if(st === "ERROR"){
     E.bar.classList.remove("busy");
     setStatus("err", "Failed. Check the logs below.");
+    hideLink();
     stopWatching(); E.stopBtn.disabled = true;
     archiveIfPending();
   } else if(String(st).startsWith("CANCEL")){
@@ -871,8 +1034,67 @@ function appendLog(text){
   renderLogs();
   const m = S.logRaw.match(LINK_RE);
   if(m && !S.link){ S.link = m[0]; saveLink(m[0]); showLink(m[0]); }
+  detectMarkers();
   if(/Remote link: FAILED/i.test(S.logRaw)){
     setMsg("Kaggle ran the notebook but no link was produced. Open it on kaggle.com to see why.", "err");
+  }
+}
+
+// ── Control-server markers printed by cell 3 (OTUNNEL-URL / CONTROL-TOKEN /
+//    NEWLINK-URL). They are hidden from the visible log (NOISE) but parsed
+//    from the raw stream, enabling "New link" and graceful stop.
+function detectMarkers(){
+  const mo = S.logRaw.match(/OTUNNEL-URL:\s*(\S+)/);
+  if(mo && mo[1] !== S.ctrlUrl){
+    S.ctrlUrl = mo[1];
+    saveLink(null, { ctrlUrl:S.ctrlUrl });
+    updateCtrlUi();
+  }
+  const mt = S.logRaw.match(/CONTROL-TOKEN:\s*(\S+)/);
+  if(mt && mt[1] !== S.ctrlToken){
+    S.ctrlToken = mt[1];
+    saveLink(null, { ctrlToken:S.ctrlToken });
+    updateCtrlUi();
+  }
+  const mn = S.logRaw.match(/NEWLINK-URL:\s*(\S+)/);
+  if(mn && mn[1] !== S.link){ showLink(mn[1]); saveLink(mn[1]); }
+  if(/CONTROL-ERROR:/.test(S.logRaw) && !S.ctrlErrorShown){
+    S.ctrlErrorShown = true;
+    setMsg("The session's control server failed to start — stop/new-link controls are unavailable for this run.", "warn");
+  }
+}
+function updateCtrlUi(){
+  E.newLinkBtn.hidden = !(S.ctrlUrl && S.ctrlToken);
+}
+
+async function requestNewLink(){
+  if(!S.ctrlUrl || !S.ctrlToken){
+    setMsg("No control server for this session — a fresh link isn't available right now.", "warn");
+    return;
+  }
+  E.newLinkBtn.disabled = true;
+  const oldLabel = E.newLinkBtn.textContent;
+  E.newLinkBtn.textContent = "New link…";
+  try{
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 90000);
+    let r, j = {};
+    try{
+      r = await fetch(S.ctrlUrl.replace(/\/+$/, "") + "/newlink", {
+        method:"POST",
+        headers:{ "Content-Type":"application/json", "X-Control-Token": S.ctrlToken },
+        credentials:"omit", signal: ctrl.signal,
+      });
+      j = await r.json().catch(() => ({}));
+    } finally { clearTimeout(t); }
+    if(!r.ok || !j.ok || !j.url) throw new Error(j.error || ("HTTP " + r.status));
+    showLink(j.url); saveLink(j.url);
+    setMsg("New link ready.", "ok");
+  }catch(e){
+    setMsg("Could not generate a new link: " + ((e && e.name) === "AbortError" ? "timed out" : (e.message || "error")), "err");
+  }finally{
+    E.newLinkBtn.disabled = false;
+    E.newLinkBtn.textContent = oldLabel;
   }
 }
 
@@ -889,10 +1111,31 @@ function showLink(url){
 }
 function hideLink(){ E.linkBox.hidden = true; S.link = ""; }
 
-// ── Stop (cancel only — this UI never deletes a notebook) ─────────────
+// ── Stop: graceful via the notebook's own control server when available
+//    (cell exits → session COMPLETE → Kaggle persists files → this site
+//    banks the state). No delete, no cancel needed. Legacy cancel path is
+//    only the fallback. This UI never deletes a notebook. ──────────────
 async function stopSession(slug){
   const target = slug || S.slug;
   if(!target) return;
+  if(target === S.slug && S.ctrlUrl && S.ctrlToken){
+    E.stopBtn.disabled = true;
+    setMsg("Stopping…");
+    try{
+      const r = await fetch(S.ctrlUrl.replace(/\/+$/, "") + "/stop", {
+        method:"POST",
+        headers:{ "Content-Type":"application/json", "X-Control-Token": S.ctrlToken },
+        credentials:"omit",
+      });
+      const j = await r.json().catch(() => ({}));
+      if(!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
+      setMsg("Stopping… the session will finish and save its files shortly.");
+      return; // statusTick sees COMPLETE → archiveIfPending banks the state
+    }catch(e){
+      setMsg("Control server unreachable (" + (e.message || "error") + ") — trying Kaggle's stop instead.", "warn");
+      // fall through to the legacy cancel path below
+    }
+  }
   setMsg("Stopping…");
   try{
     let id = (!slug && S.kernelId) ? S.kernelId : null;
@@ -934,6 +1177,7 @@ async function stopSession(slug){
   }
 }
 E.stopBtn.onclick = () => stopSession(null);
+E.newLinkBtn.onclick = requestNewLink;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Running sessions list (all active notebooks on this account)
@@ -1003,7 +1247,11 @@ async function boot(){
     if(["QUEUED","RUNNING","NEW_SCRIPT"].includes(st)){
       attach(slug, null, "");
       const l = savedLink();
-      if(l){ showLink(l.url); setMsg("Your session is still running.", "ok"); }
+      if(l){
+        showLink(l.url);
+        if(l.ctrlUrl){ S.ctrlUrl = l.ctrlUrl; S.ctrlToken = l.ctrlToken || ""; updateCtrlUi(); }
+        setMsg("Your session is still running.", "ok");
+      }
       else setMsg("Your session is running, but this browser never saw its link. Watch the logs below for it.", "warn");
     } else if(st === "COMPLETE" || st === "ERROR"){
       const hasState = !!localStorage.getItem(dsKey(user));
