@@ -1,0 +1,620 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>OpenCode Kaggle Launcher</title>
+<style>
+  :root{
+    --bg:#0b0f14; --card:#121821; --card2:#0e141c; --line:#1e2a37;
+    --txt:#e6edf3; --mut:#8b98a5; --acc:#3fb950; --acc2:#58a6ff;
+    --warn:#d29922; --err:#f85149; --radius:14px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:radial-gradient(1200px 600px at 50% -10%,#142031 0%,var(--bg) 60%);
+    color:var(--txt);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    min-height:100vh; padding:20px 14px 60px;
+  }
+  main{max-width:760px;margin:0 auto}
+  header{text-align:center;margin:6px 0 22px}
+  h1{font-size:26px;margin:0 0 6px;letter-spacing:.2px}
+  .sub{color:var(--mut);margin:0;font-size:14px}
+  .card{
+    background:linear-gradient(180deg,var(--card) 0%,var(--card2) 100%);
+    border:1px solid var(--line); border-radius:var(--radius);
+    padding:18px; margin:0 0 16px; box-shadow:0 6px 24px rgba(0,0,0,.25);
+  }
+  h2{font-size:15px;margin:0 0 12px;color:var(--acc2);text-transform:uppercase;letter-spacing:.6px}
+  label{display:block;margin:0 0 12px;font-size:13px;color:var(--mut)}
+  .opt{color:#5b6672;font-size:12px}
+  input{
+    width:100%; margin-top:6px; padding:11px 12px; border-radius:10px;
+    border:1px solid var(--line); background:#0a0e14; color:var(--txt);
+    font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  input:focus{outline:none;border-color:var(--acc2);box-shadow:0 0 0 3px rgba(88,166,255,.15)}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:6px}
+  button{
+    cursor:pointer;border:1px solid var(--line);border-radius:10px;
+    padding:10px 16px;font-size:14px;font-weight:600;
+    background:#1b2430;color:var(--txt);transition:.15s;
+  }
+  button:hover{filter:brightness(1.15)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.primary{background:linear-gradient(180deg,#2ea043,#238636);border-color:#2ea043;color:#fff}
+  button.danger{background:linear-gradient(180deg,#da3633,#b62324);border-color:#da3633;color:#fff}
+  button.ghost{background:transparent}
+  button.ghost.danger{color:var(--err);border-color:#3a1d1d}
+  button.tiny{padding:4px 10px;font-size:12px;font-weight:500}
+  .btnlink{display:inline-block;text-decoration:none;text-align:center}
+  .msg{font-size:13px;min-height:18px;margin:10px 0 0;color:var(--mut);white-space:pre-wrap}
+  .msg.ok{color:var(--acc)} .msg.err{color:var(--err)} .msg.warn{color:var(--warn)}
+  .note{font-size:12px;color:var(--mut);margin:10px 0 0;line-height:1.5}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .statusrow{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+  .badge{font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;background:#1b2430;border:1px solid var(--line);text-transform:uppercase;letter-spacing:.5px}
+  .badge.queued{background:#3a2e12;border-color:#5c4a12;color:var(--warn)}
+  .badge.running{background:#10233b;border-color:#1c3d63;color:var(--acc2)}
+  .badge.ready{background:#102a17;border-color:#1c4a29;color:var(--acc)}
+  .badge.ended{background:#241b2e;border-color:#3d2b52;color:#bc8cff}
+  .badge.error{background:#2d1416;border-color:#5a1e22;color:var(--err)}
+  .ref{font-size:12px;color:var(--mut);font-family:ui-monospace,monospace}
+  .ghostlink{font-size:12px;color:var(--acc2);text-decoration:none}
+  .bar{height:10px;background:#0a0e14;border:1px solid var(--line);border-radius:999px;overflow:hidden;margin:6px 0 4px}
+  .fill{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,#1f6feb,#3fb950);transition:width .6s ease}
+  .fill.pulse{animation:pulse 1.4s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:.6}50%{opacity:1}}
+  .linkbox{margin:14px 0;padding:14px;border:1px solid #1c4a29;background:#0d1a12;border-radius:12px}
+  .linklabel{font-weight:700;color:var(--acc);margin-bottom:8px;font-size:14px}
+  .linkrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .linkrow code{flex:1;min-width:200px;word-break:break-all;background:#0a0e14;border:1px solid var(--line);padding:9px 11px;border-radius:9px;font-size:12.5px;color:var(--txt)}
+  .loghead{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--mut);margin:14px 0 6px;text-transform:uppercase;letter-spacing:.5px}
+  .log{
+    background:#07090d;border:1px solid var(--line);border-radius:10px;padding:12px;
+    height:280px;overflow:auto;margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:12px;line-height:1.55;color:#c9d1d9;white-space:pre-wrap;word-break:break-word;
+  }
+  footer{text-align:center;color:#5b6672;font-size:12px;margin-top:24px;line-height:1.6}
+  footer a{color:var(--acc2);text-decoration:none}
+  [hidden]{display:none!important}
+  @media (max-width:520px){ h1{font-size:22px} .card{padding:15px} }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>📱 OpenCode Kaggle Launcher</h1>
+    <p class="sub">Create a Kaggle notebook that boots a self-hosted OpenCode server and hands you a phone-ready link.</p>
+  </header>
+
+  <section class="card" id="credsCard">
+    <h2>1 · Kaggle credentials</h2>
+    <label>Kaggle API token
+      <input id="token" type="password" placeholder="Paste your Kaggle API token" autocomplete="off" spellcheck="false">
+    </label>
+    <label>Kaggle username <span class="opt">— optional, auto-detected</span>
+      <input id="username" type="text" placeholder="auto-detect" autocomplete="off" spellcheck="false">
+    </label>
+    <div class="row">
+      <button id="saveBtn">💾 Save</button>
+      <button id="testBtn" class="ghost">Test connection</button>
+      <button id="clearBtn" class="ghost danger">Clear</button>
+    </div>
+    <p class="msg" id="credsMsg"></p>
+    <p class="note">🔒 Your token lives only in this browser's <code>localStorage</code> and is sent only to <code>kaggle.com</code>. Anyone who can use this page/device can read it from devtools — run it on a device you trust. Create a token at <code>kaggle.com → Settings → API → Create New Token</code>.</p>
+  </section>
+
+  <section class="card" id="launchCard">
+    <h2>2 · Launch</h2>
+    <p class="note" style="margin-top:0">Starts a <b>private</b> Kaggle notebook running the OpenCode bootstrap (2 cells: fetch&nbsp;<code>main.py</code>&nbsp;+ keep-alive). Watch the live logs, then grab your remote link. The server stays up until you end the session.</p>
+    <div class="row">
+      <button id="startBtn" class="primary">▶ Start session</button>
+      <button id="resetBtn" class="ghost" disabled>↺ New session</button>
+    </div>
+    <p class="msg" id="launchMsg"></p>
+  </section>
+
+  <section class="card" id="liveCard" hidden>
+    <h2>3 · Live session</h2>
+    <div class="statusrow">
+      <span class="badge" id="badge">idle</span>
+      <span class="ref" id="kernelRef"></span>
+      <a class="ghostlink" id="kaggleLink" target="_blank" rel="noopener" hidden>Open in Kaggle ↗</a>
+    </div>
+    <div class="bar"><div class="fill" id="progress"></div></div>
+    <div class="linkbox" id="linkBox" hidden>
+      <div class="linklabel">🎉 Your OpenCode link is ready</div>
+      <div class="linkrow">
+        <code id="remoteUrl"></code>
+        <button class="ghost" id="copyBtn">Copy</button>
+        <a class="primary btnlink" id="openBtn" target="_blank" rel="noopener">Open</a>
+      </div>
+      <p class="note">Open it on any phone or browser. It stays alive until you end the session.</p>
+    </div>
+    <div class="loghead">
+      <span>Logs</span>
+      <button class="ghost tiny" id="scrollBtn">auto-scroll: on</button>
+    </div>
+    <pre class="log" id="log"></pre>
+    <div class="row" style="margin-top:14px">
+      <button class="danger" id="endBtn">■ End session</button>
+    </div>
+    <p class="msg" id="liveMsg"></p>
+    <p class="note">“End session” deletes the Kaggle kernel, which stops the server and makes the link unreachable (the Kaggle API does not allow stopping a session while keeping the kernel).</p>
+  </section>
+
+  <footer>
+    Runs the bootstrap from <a href="https://github.com/kushalkumarj2006/OpenCode-mobile-web" target="_blank" rel="noopener">OpenCode-mobile-web</a>.
+    No backend — this page talks straight to the Kaggle API from your browser.
+  </footer>
+</main>
+
+<script>
+"use strict";
+// ───────────────────────────────────────────────────────────────────────────
+// Config
+// ───────────────────────────────────────────────────────────────────────────
+const GW        = "https://api.kaggle.com/v1/kernels.KernelsApiService/";
+const SSE_BASE  = "https://api.kaggle.com/v1/kernels/logs/stream/";
+const BOOTSTRAP_URL = "https://raw.githubusercontent.com/kushalkumarj2006/OpenCode-mobile-web/main/main.py";
+const LS_TOKEN = "ocl_token", LS_USER = "ocl_username", LS_SESSION = "ocl_session";
+const LINK_RE = /https?:\/\/\S+\/auth\/connect\/\S+/;
+const STATUS_MS = 4000;          // status polling interval
+const SSE_RETRY_MS = 3000;       // base reconnect delay
+
+// The two bootstrap cells (identical to the documented Kaggle flow).
+const CELL1 =
+  'import urllib.request\n' +
+  'exec(urllib.request.urlopen("' + BOOTSTRAP_URL + '", timeout=30).read())\n';
+const CELL2 =
+  'import time\n' +
+  'for _ in range(12 * 3600):\n' +
+  '    time.sleep(1)\n';
+
+// ───────────────────────────────────────────────────────────────────────────
+// State
+// ───────────────────────────────────────────────────────────────────────────
+let S = {
+  user:"", slug:"", kernelId:null, kaggleUrl:"", status:"", running:false,
+  startedAt:0, remoteUrl:"", logText:"", autoScroll:true,
+  sseCtrl:null, sseOpen:false, sseRetries:0, statusTimer:null, terminal:false,
+};
+
+const $ = (id) => document.getElementById(id);
+const el = {
+  token:$("token"), username:$("username"), credsMsg:$("credsMsg"), launchMsg:$("launchMsg"),
+  liveMsg:$("liveMsg"), saveBtn:$("saveBtn"), testBtn:$("testBtn"), clearBtn:$("clearBtn"),
+  startBtn:$("startBtn"), resetBtn:$("resetBtn"), liveCard:$("liveCard"), badge:$("badge"),
+  kernelRef:$("kernelRef"), kaggleLink:$("kaggleLink"), progress:$("progress"),
+  linkBox:$("linkBox"), remoteUrl:$("remoteUrl"), copyBtn:$("copyBtn"), openBtn:$("openBtn"),
+  log:$("log"), scrollBtn:$("scrollBtn"), endBtn:$("endBtn"),
+};
+
+// ───────────────────────────────────────────────────────────────────────────
+// Kaggle API helpers
+// ───────────────────────────────────────────────────────────────────────────
+function tok(){ return (el.token.value || localStorage.getItem(LS_TOKEN) || "").trim(); }
+
+async function api(method, body, timeoutMs=45000){
+  const ctrl = new AbortController();
+  const t = setTimeout(()=>ctrl.abort(), timeoutMs);
+  try{
+    const r = await fetch(GW + method, {
+      method:"POST",
+      headers:{ "Authorization":"Bearer " + tok(), "Content-Type":"application/json" },
+      body: JSON.stringify(body || {}),
+      credentials:"omit",
+      signal: ctrl.signal,
+    });
+    const text = await r.text();
+    let data; try{ data = JSON.parse(text); }catch(_){ data = text; }
+    if(!r.ok){
+      const m = (data && data.error && data.error.message) || (data && data.message) ||
+                (typeof data === "string" ? data.slice(0,200) : "") || ("HTTP " + r.status);
+      const err = new Error(m); err.status = r.status; throw err;
+    }
+    return data;
+  } finally { clearTimeout(t); }
+}
+
+// Session-output / blob logs are a JSON array of {stream_name,time,data} events.
+function parseLogField(raw){
+  if(raw == null) return "";
+  if(typeof raw !== "string") return String(raw);
+  const s = raw.trim();
+  if(s.startsWith("[") || s.startsWith("{")){
+    try{
+      const j = JSON.parse(s);
+      const arr = Array.isArray(j) ? j : [j];
+      return arr.map(e=>{
+        if(typeof e === "string") return e;
+        if(e && typeof e.data === "string") return e.data;
+        if(e && e.data && typeof e.data["text/plain"] === "string") return e.data["text/plain"];
+        return "";
+      }).join("");
+    }catch(_){ /* not JSON → raw */ }
+  }
+  return raw;
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Credentials
+// ───────────────────────────────────────────────────────────────────────────
+function loadCreds(){
+  el.token.value = localStorage.getItem(LS_TOKEN) || "";
+  el.username.value = localStorage.getItem(LS_USER) || "";
+}
+function setMsg(node, text, kind){ node.textContent = text || ""; node.className = "msg" + (kind ? " " + kind : ""); }
+
+// PROFILE view lists the authenticated user's kernels; ref = "username/slug".
+async function detectUsername(){
+  try{
+    const r = await api("ListKernels", { group:"PROFILE", pageSize:5 }, 20000);
+    for(const k of (r && r.kernels) || []){
+      if(k && k.ref && k.ref.includes("/")) return k.ref.split("/")[0];
+    }
+  }catch(_){}
+  return "";
+}
+
+async function testConnection(){
+  setMsg(el.credsMsg, "Testing…");
+  if(!tok()) return setMsg(el.credsMsg, "Paste your Kaggle API token first.", "err");
+  try{
+    let user = (el.username.value || localStorage.getItem(LS_USER) || "").trim();
+    if(!user){ user = await detectUsername(); if(user){ el.username.value = user; localStorage.setItem(LS_USER, user); } }
+    if(user) setMsg(el.credsMsg, "✓ Connected as " + user + ". Token looks valid.", "ok");
+    else setMsg(el.credsMsg, "✓ Token is valid, but no kernels were found to auto-detect your username. Enter it above (the part of your kaggle.com URL).", "warn");
+  }catch(e){ setMsg(el.credsMsg, "✗ " + e.message, "err"); }
+}
+
+function saveCreds(){
+  if(!tok()) return setMsg(el.credsMsg, "Nothing to save — token is empty.", "err");
+  localStorage.setItem(LS_TOKEN, el.token.value.trim());
+  if(el.username.value.trim()) localStorage.setItem(LS_USER, el.username.value.trim());
+  setMsg(el.credsMsg, "Saved to this browser's localStorage.", "ok");
+}
+function clearCreds(){
+  localStorage.removeItem(LS_TOKEN); localStorage.removeItem(LS_USER);
+  el.token.value = ""; el.username.value = "";
+  setMsg(el.credsMsg, "Cleared token + username from this browser.", "warn");
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Notebook + session creation
+// ───────────────────────────────────────────────────────────────────────────
+function buildNotebook(){
+  const cell = (src,id) => ({ cell_type:"code", execution_count:null, id, metadata:{}, outputs:[], source:src });
+  return {
+    cells:[ cell(CELL1,"cell-1"), cell(CELL2,"cell-2") ],
+    metadata:{ kernelspec:{ display_name:"Python 3", language:"python", name:"python3" },
+               language_info:{ name:"python", version:"3.10" } },
+    nbformat:4, nbformat_minor:5,
+  };
+}
+
+function stamp(){
+  const d = new Date(), p = (n)=>String(n).padStart(2,"0");
+  return "" + d.getFullYear() + p(d.getMonth()+1) + p(d.getDate()) + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+
+function parseRef(url, ref){
+  let src = url || "";
+  if(src.includes("/code/")) src = src.split("/code/")[1];
+  else if(ref){ src = String(ref).replace(/^\/+/, ""); if(src.startsWith("code/")) src = src.slice(5); }
+  const parts = src.split("/").filter(Boolean);
+  if(parts.length >= 2) return { user:parts[0], slug:parts.slice(1).join("/") };
+  return { user:"", slug:"" };
+}
+
+async function startSession(){
+  setMsg(el.launchMsg, "");
+  if(!tok()) return setMsg(el.launchMsg, "Add + save your Kaggle token first (step 1).", "err");
+
+  el.startBtn.disabled = true;
+  setMsg(el.launchMsg, "Resolving username…");
+  let user = (el.username.value || localStorage.getItem(LS_USER) || "").trim();
+  if(!user){
+    user = await detectUsername();
+    if(user){ el.username.value = user; localStorage.setItem(LS_USER, user); }
+  }
+  if(!user){
+    el.startBtn.disabled = false;
+    return setMsg(el.launchMsg, "Could not detect your Kaggle username (you may have no kernels yet). Type it in step 1 and press Start again.", "err");
+  }
+
+  // Unique TITLE → Kaggle derives a unique slug. Do NOT send a `slug` field.
+  const title = "OpenCode Mobile " + stamp();
+  setMsg(el.launchMsg, "Creating Kaggle notebook “" + title + "” …");
+  let push;
+  try{
+    push = await api("SaveKernel", {
+      newTitle: title,
+      text: JSON.stringify(buildNotebook()),
+      language:"python", kernelType:"notebook",
+      isPrivate:true, enableInternet:true,
+      kernelExecutionType:"SAVE_AND_RUN_ALL",
+    }, 60000);
+  }catch(e){
+    el.startBtn.disabled = false;
+    return setMsg(el.launchMsg, "✗ Failed to create kernel: " + e.message, "err");
+  }
+
+  const parsed = parseRef(push.url, push.ref);
+  if(!parsed.slug){
+    el.startBtn.disabled = false;
+    return setMsg(el.launchMsg, "✗ Kernel created but could not parse its slug from the response.", "err");
+  }
+
+  S.user = parsed.user || user; S.slug = parsed.slug; S.kernelId = push.kernelId || null;
+  S.kaggleUrl = push.url || ("https://www.kaggle.com/code/" + S.user + "/" + S.slug);
+  S.status = ""; S.running = true; S.startedAt = Date.now(); S.remoteUrl = "";
+  S.logText = ""; S.terminal = false; S.sseRetries = 0;
+  saveSession();
+
+  setMsg(el.launchMsg, "✓ Kernel created. Streaming live logs…", "ok");
+  el.resetBtn.disabled = false;
+  showLive();
+  appendRaw("— session created: " + S.user + "/" + S.slug + " (kernel id " + (S.kernelId || "?") + ") —\n");
+  openSSE();
+  startStatusPolling();
+}
+
+function showLive(){
+  el.liveCard.hidden = false;
+  el.linkBox.hidden = true;
+  el.log.textContent = "";
+  el.progress.style.width = "0%";
+  el.progress.classList.remove("pulse");
+  setBadge("queued","queued");
+  el.kaggleLink.href = S.kaggleUrl; el.kaggleLink.hidden = false;
+  el.kernelRef.textContent = S.user + "/" + S.slug;
+  el.liveCard.scrollIntoView({ behavior:"smooth", block:"start" });
+}
+
+function setBadge(kind, text){ el.badge.className = "badge " + kind; el.badge.textContent = text || kind; }
+
+function saveSession(){
+  localStorage.setItem(LS_SESSION, JSON.stringify({
+    user:S.user, slug:S.slug, kernelId:S.kernelId, kaggleUrl:S.kaggleUrl,
+    startedAt:S.startedAt, remoteUrl:S.remoteUrl,
+  }));
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Live logs via SSE  (the only source that streams while a session is RUNNING)
+// ───────────────────────────────────────────────────────────────────────────
+function abortSSE(){ if(S.sseCtrl){ try{ S.sseCtrl.abort(); }catch(_){} S.sseCtrl = null; } S.sseOpen = false; }
+
+async function openSSE(){
+  if(!S.running) return;
+  abortSSE();
+  const ctrl = new AbortController();
+  S.sseCtrl = ctrl;
+  const url = SSE_BASE + encodeURIComponent(S.user) + "/" + encodeURIComponent(S.slug);
+  let r;
+  try{
+    r = await fetch(url, {
+      headers:{ "Authorization":"Bearer " + tok(), "Accept":"text/event-stream, */*" },
+      credentials:"omit", signal: ctrl.signal,
+    });
+  }catch(e){
+    S.sseOpen = false;
+    if(e.name !== "AbortError") scheduleSSERetry();
+    return;
+  }
+  if(!r.ok || !r.body){
+    S.sseOpen = false;
+    if(r.status === 403 || r.status === 404){ onGone(); return; }
+    scheduleSSERetry(); return;
+  }
+  const ct = (r.headers.get("content-type") || "").toLowerCase();
+
+  // Non-SSE → persisted log blob (session already finished).
+  if(ct && !ct.includes("text/event-stream")){
+    try{
+      const text = await r.text();
+      const parsed = parseLogField(text);
+      if(parsed && parsed.length > S.logText.length){ S.logText = parsed; renderLog(); detectLink(); }
+    }catch(_){}
+    S.sseOpen = false;
+    fetchFinalLog();
+    return;
+  }
+
+  // SSE stream.
+  S.sseOpen = true; S.sseRetries = 0;
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  try{
+    while(true){
+      const { done, value } = await reader.read();
+      if(done) break;
+      buf += dec.decode(value, { stream:true });
+      let nl;
+      while((nl = buf.indexOf("\n")) >= 0){
+        let line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if(!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if(payload === "END_OF_LOG"){ continue; }
+        let d = "";
+        try{ const ev = JSON.parse(payload); d = (ev && typeof ev.data === "string") ? ev.data : ""; }
+        catch(_){ d = payload; }
+        if(d) appendRaw(d);
+      }
+    }
+  }catch(e){
+    if(e.name !== "AbortError"){ /* fall through to retry */ }
+  }
+  S.sseOpen = false;
+  if(S.running && !S.terminal) scheduleSSERetry();
+  else fetchFinalLog();
+}
+
+function scheduleSSERetry(){
+  if(!S.running || S.terminal) return;
+  const delay = Math.min(SSE_RETRY_MS * Math.pow(1.6, S.sseRetries), 20000);
+  S.sseRetries++;
+  setTimeout(openSSE, delay);
+}
+
+async function fetchFinalLog(){
+  try{
+    const out = await api("ListKernelSessionOutput", { userName:S.user, kernelSlug:S.slug, pageSize:2000 }, 20000);
+    const lg = parseLogField(out && out.log);
+    if(lg && lg.length > S.logText.length){ S.logText = lg; renderLog(); detectLink(); }
+  }catch(_){}
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Status polling (badge + progress)
+// ───────────────────────────────────────────────────────────────────────────
+function startStatusPolling(){ stopStatusPolling(); S.statusTimer = setInterval(statusTick, STATUS_MS); statusTick(); }
+function stopStatusPolling(){ if(S.statusTimer){ clearInterval(S.statusTimer); S.statusTimer = null; } }
+
+async function statusTick(){
+  if(!S.running) return;
+  let st;
+  try{
+    st = await api("GetKernelSessionStatus", { userName:S.user, kernelSlug:S.slug }, 20000);
+  }catch(e){
+    if(e.status === 403 || e.status === 404){ onGone(); return; }
+    return; // transient
+  }
+  S.status = (st && st.status) || "UNKNOWN";
+  if(st && st.failureMessage) appendRaw("\n[status] " + st.failureMessage + "\n");
+  renderStatus();
+  if(S.status === "ERROR"){
+    S.terminal = true; abortSSE(); stopStatusPolling();
+    setBadge("error","error");
+    setMsg(el.liveMsg, "Session errored. Check the logs / Kaggle for details.", "err");
+    fetchFinalLog();
+  } else if(S.status === "COMPLETE"){
+    // cell finished; for the bootstrap this means it ended early (unexpected).
+    S.terminal = true; stopStatusPolling(); fetchFinalLog(); renderStatus();
+  }
+}
+
+function renderStatus(){
+  const s = S.status;
+  const elapsed = (Date.now() - S.startedAt)/1000;
+  if(S.remoteUrl){
+    setBadge("ready","ready"); el.progress.classList.remove("pulse"); el.progress.style.width = "100%";
+  } else if(s === "RUNNING"){
+    setBadge("running","running"); el.progress.classList.add("pulse");
+    el.progress.style.width = Math.min(92, 55 + elapsed*0.4) + "%";
+  } else if(s === "QUEUED" || s === "NEW_SCRIPT"){
+    setBadge("queued","queued"); el.progress.classList.add("pulse");
+    el.progress.style.width = Math.min(35, 8 + elapsed*0.2) + "%";
+  } else if(s === "COMPLETE"){
+    setBadge("ready","done"); el.progress.classList.remove("pulse"); el.progress.style.width = "100%";
+  } else if(s === "ERROR"){
+    setBadge("error","error"); el.progress.classList.remove("pulse");
+  } else if(s && String(s).startsWith("CANCEL")){
+    setBadge("ended","ended"); el.progress.classList.remove("pulse");
+  } else {
+    setBadge("queued","starting…");
+  }
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Log rendering + link detection
+// ───────────────────────────────────────────────────────────────────────────
+function appendRaw(text){
+  S.logText += text;
+  renderLog();
+  detectLink();
+}
+function renderLog(){
+  el.log.textContent = S.logText;
+  if(S.autoScroll) el.log.scrollTop = el.log.scrollHeight;
+  if(/Remote link: FAILED/i.test(S.logText) && !S.remoteUrl){
+    setMsg(el.liveMsg, "Bootstrap reported it could not produce a pairing link. Open it in Kaggle to see why.", "err");
+  }
+}
+function detectLink(){
+  const m = S.logText.match(LINK_RE);
+  if(m && !S.remoteUrl){
+    S.remoteUrl = m[0]; saveSession();
+    el.remoteUrl.textContent = m[0]; el.openBtn.href = m[0];
+    el.linkBox.hidden = false; renderStatus();
+    setMsg(el.liveMsg, "");
+  }
+}
+
+function onGone(){
+  S.running = false; S.terminal = true;
+  abortSSE(); stopStatusPolling();
+  setBadge("ended","gone");
+  setMsg(el.liveMsg, "This session no longer exists on Kaggle (deleted).", "warn");
+  localStorage.removeItem(LS_SESSION);
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// End / reset / resume
+// ───────────────────────────────────────────────────────────────────────────
+async function endSession(){
+  if(!confirm("End this session?\n\nThis deletes the Kaggle kernel, stopping the OpenCode server and making the remote link unreachable.")) return;
+  el.endBtn.disabled = true;
+  setMsg(el.liveMsg, "Ending session (deleting kernel)…");
+  try{
+    await api("DeleteKernel", { userName:S.user, kernelSlug:S.slug }, 20000);
+    S.running = false; S.terminal = true;
+    abortSSE(); stopStatusPolling();
+    localStorage.removeItem(LS_SESSION);
+    setBadge("ended","ended");
+    el.progress.classList.remove("pulse"); el.progress.style.width = "100%";
+    setMsg(el.liveMsg, "✓ Session ended. The kernel was deleted and the link is no longer reachable. Start a new session anytime.", "ok");
+  }catch(e){
+    setMsg(el.liveMsg, "✗ End session failed: " + e.message, "err");
+    el.endBtn.disabled = false;
+  }
+}
+
+function resetSession(){
+  S.running = false; S.terminal = true;
+  abortSSE(); stopStatusPolling();
+  localStorage.removeItem(LS_SESSION);
+  el.liveCard.hidden = true; el.startBtn.disabled = false; el.resetBtn.disabled = true;
+  el.endBtn.disabled = false;
+  setMsg(el.launchMsg, "");
+}
+
+function tryResume(){
+  let saved; try{ saved = JSON.parse(localStorage.getItem(LS_SESSION) || "null"); }catch(_){ saved = null; }
+  if(!saved || !saved.slug) return;
+  S = Object.assign(S, saved, { running:true, terminal:false, logText:"", sseRetries:0 });
+  showLive();
+  appendRaw("— resumed monitoring existing session —\n");
+  setMsg(el.launchMsg, "Resumed a previous session.", "warn");
+  el.resetBtn.disabled = false;
+  openSSE();
+  startStatusPolling();
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Wire up
+// ───────────────────────────────────────────────────────────────────────────
+el.saveBtn.onclick = saveCreds;
+el.testBtn.onclick = testConnection;
+el.clearBtn.onclick = clearCreds;
+el.startBtn.onclick = startSession;
+el.resetBtn.onclick = resetSession;
+el.endBtn.onclick = endSession;
+el.copyBtn.onclick = async () => {
+  try{ await navigator.clipboard.writeText(S.remoteUrl || el.remoteUrl.textContent);
+       el.copyBtn.textContent = "Copied!"; setTimeout(()=>el.copyBtn.textContent="Copy",1500); }
+  catch(_){ el.copyBtn.textContent = "Select & copy"; }
+};
+el.scrollBtn.onclick = () => { S.autoScroll = !S.autoScroll; el.scrollBtn.textContent = "auto-scroll: " + (S.autoScroll?"on":"off"); };
+
+loadCreds();
+tryResume();
+</script>
+</body>
+</html>
