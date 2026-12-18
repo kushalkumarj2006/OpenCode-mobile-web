@@ -126,6 +126,7 @@
         <button class="btn" id="copyBtn">Copy link</button>
         <a class="btn green" id="openBtn" target="_blank" rel="noopener">Open OpenCode</a>
       </div>
+      <div style="font-size:12px;color:var(--mut);margin-top:8px">Your OpenCode chats stay alive as long as this session is running — come back to this page anytime to find your link.</div>
     </div>
     <div class="btnrow">
       <button class="btn green" id="startBtn">Start session</button>
@@ -663,7 +664,7 @@ async function boot(){
       if(l){ showLink(l.url); setMsg("Your session is still running.", "ok"); }
       else setMsg("Your session is running, but this browser never saw its link. Watch the logs below for it.", "warn");
     } else if(st === "COMPLETE" || st === "ERROR"){
-      setMsg("Last run finished. Press Start session to run it again — the notebook is kept on Kaggle.", "warn");
+      setMsg("Last run finished. Press Start session to run it again. Note: Kaggle gives every run fresh files, so OpenCode starts clean.", "warn");
     } else {
       setMsg("Not running. Press Start session.");
     }
