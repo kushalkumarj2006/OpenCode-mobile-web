@@ -126,7 +126,7 @@
         <button class="btn" id="copyBtn">Copy link</button>
         <a class="btn green" id="openBtn" target="_blank" rel="noopener">Open OpenCode</a>
       </div>
-      <div style="font-size:12px;color:var(--mut);margin-top:8px">Your OpenCode chats stay alive as long as this session is running — come back to this page anytime to find your link.</div>
+      <div style="font-size:12px;color:var(--mut);margin-top:8px">Your OpenCode chats stay alive while this session runs — come back anytime to find your link. When you stop the session, your state is saved and restored automatically on the next run.</div>
     </div>
     <div class="btnrow">
       <button class="btn green" id="startBtn">Start session</button>
@@ -179,6 +179,53 @@ const CELL2 =
   'import time\n' +
   'for _ in range(12 * 3600):\n' +
   '    time.sleep(1)\n';
+
+// ── Dataset bridge: OpenCode state survives between runs via a private
+//    Kaggle dataset ("opencode-state"). The notebook gets a restore cell that
+//    unzips the previous run's saved state into /kaggle/working before the
+//    bootstrap runs. Mount path verified: /kaggle/input/datasets/{user}/{slug}/
+const DS_SLUG  = "opencode-state";
+const DS_TITLE = "OpenCode State";
+const OUTPUT_DL = "https://www.kaggle.com/api/v1/kernels/output/download/";
+const LS_DS = "ocl_ds", LS_PENDING = "ocl_pending";
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+function restoreCell(user){
+  // The state is stored as a raw zip named oc-state.bin (Kaggle extracts .zip
+  // files but stores .bin as-is — verified), so this cell unzips it back.
+  // It also waits briefly for the dataset mount to appear.
+  return (
+    'import os, time, zipfile\n' +
+    'SRC = "/kaggle/input/datasets/' + user + '/' + DS_SLUG + '"\n' +
+    'DST = "/kaggle/working"\n' +
+    'try:\n' +
+    '    src = None\n' +
+    '    for i in range(20):\n' +
+    '        if os.path.isdir(SRC):\n' +
+    '            cand = os.path.join(SRC, "oc-state.bin")\n' +
+    '            if os.path.isfile(cand):\n' +
+    '                src = cand\n' +
+    '                break\n' +
+    '            for f in sorted(os.listdir(SRC)):\n' +
+    '                if f.endswith(".bin"):\n' +
+    '                    src = os.path.join(SRC, f)\n' +
+    '                    break\n' +
+    '            if src:\n' +
+    '                break\n' +
+    '        time.sleep(1)\n' +
+    '    if src:\n' +
+    '        with zipfile.ZipFile(src) as z:\n' +
+    '            members = [m for m in z.namelist() if not m.endswith("/")]\n' +
+    '            z.extractall(DST)\n' +
+    '        print("RESTORED-PREVIOUS-STATE: %d files" % len(members))\n' +
+    '    elif os.path.isdir(SRC):\n' +
+    '        print("RESTORE: no saved state (fresh start)")\n' +
+    '    else:\n' +
+    '        print("RESTORE: dataset not mounted (fresh start)")\n' +
+    'except Exception as e:\n' +
+    '    print("RESTORE-ERROR:", repr(e))\n'
+  );
+}
 
 // Log noise to strip (debugger/frozen-module chatter, nbformat warnings).
 const NOISE = [
@@ -268,6 +315,147 @@ function parseLogField(raw){
 }
 
 // ═══════════════════════════════════════════════════════════════════════
+// Dataset bridge — save/restore OpenCode state between runs
+// ═══════════════════════════════════════════════════════════════════════
+function dsKey(user){ return LS_DS + ":" + user; }
+function setPending(slug){ localStorage.setItem(LS_PENDING, slug); }
+function pendingFor(slug){ return localStorage.getItem(LS_PENDING) === slug; }
+function clearPending(){ localStorage.removeItem(LS_PENDING); }
+
+// Kaggle snapshots a kernel's dataset sources AT CREATION TIME: a kernel whose
+// first push had a missing dataset never mounts it on later versions (verified).
+// So the state dataset must exist BEFORE the first push. GetDataset is 403 for
+// API tokens, and CreateDataset reports collisions in the BODY (HTTP 200 +
+// status:"Error") — hence this dance. A placeholder file makes v1 valid even
+// before any state exists.
+async function ensureDataset(user){
+  if(localStorage.getItem(dsKey(user))) return true;
+  const token = await uploadBlobBytes("oc-state-placeholder.txt", "text/plain",
+    new TextEncoder().encode("placeholder\n"));
+  const resp = await api("datasets.DatasetApiService/CreateDataset", {
+    ownerSlug:user, slug:DS_SLUG, title:DS_TITLE, licenseName:"", isPrivate:true,
+    description:"OpenCode state snapshot (created by the launcher)", files:[{ token }],
+  }, 30000);
+  if(resp && resp.status === "Error" && !/already in use/i.test(resp.error || "")){
+    throw new Error(resp.error || "could not create state dataset");
+  }
+  localStorage.setItem(dsKey(user), "1");
+  return true;
+}
+
+// Download the finished session's /kaggle/working output as a zip.
+async function downloadStateZip(user, slug){
+  let lastStatus = 0;
+  for(let i = 0; i < 3; i++){
+    try{
+      const r = await fetch(OUTPUT_DL + encodeURIComponent(user) + "/" + encodeURIComponent(slug), {
+        headers:{ "Authorization":"Bearer " + getToken() }, credentials:"omit",
+      });
+      lastStatus = r.status;
+      if(!r.ok) { await sleep(4000); continue; }
+      const buf = await r.arrayBuffer();
+      return buf.byteLength ? buf : null;
+    }catch(_){ await sleep(4000); }
+  }
+  return lastStatus ? { httpError:lastStatus } : null;
+}
+
+// Upload bytes as a blob; returns the token. The GCS PUT response is
+// CORS-opaque from our origin, but the upload itself lands server-side —
+// success is confirmed afterwards via ListDatasetFiles.
+async function uploadBlobBytes(name, ctype, buf){
+  const st = await api("blobs.BlobApiService/StartBlobUpload", {
+    type:"DATASET", name, contentType:ctype,
+    contentLength:buf.byteLength, lastModifiedEpochSeconds:Math.floor(Date.now()/1000),
+  }, 30000);
+  if(!st || !st.createUrl || !st.token) throw new Error("could not start upload");
+  try{
+    await fetch(st.createUrl, { method:"PUT", body:buf,
+      headers:{ "Content-Type":ctype }, credentials:"omit" });
+  }catch(_){ /* response blocked by CORS — upload still processed */ }
+  return st.token;
+}
+
+// Register uploaded blobs as the dataset's new version: create the dataset the
+// first time, version it afterwards (error-driven: GetDataset is 403 for API tokens).
+async function registerStateBlob(user, files){
+  const existed = !!localStorage.getItem(dsKey(user));
+  const verBody = { versionNotes:"state snapshot", deleteOldVersions:true, files };
+  const mkBody  = { ownerSlug:user, slug:DS_SLUG, title:DS_TITLE, licenseName:"", isPrivate:true,
+                    description:"OpenCode state snapshot (created by the launcher)", files };
+  const order = existed
+    ? [["datasets.DatasetApiService/CreateDatasetVersion", { ownerSlug:user, datasetSlug:DS_SLUG, body:verBody }],
+       ["datasets.DatasetApiService/CreateDataset", mkBody]]
+    : [["datasets.DatasetApiService/CreateDataset", mkBody],
+       ["datasets.DatasetApiService/CreateDatasetVersion", { ownerSlug:user, datasetSlug:DS_SLUG, body:verBody }]];
+  let lastErr = null;
+  for(const [m, body] of order){
+    try{
+      const resp = await api(m, body, 30000);
+      // CreateDataset/CreateDatasetVersion report failures in the BODY too.
+      if(resp && resp.status === "Error"){ lastErr = new Error(resp.error || "dataset error"); continue; }
+      localStorage.setItem(dsKey(user), "1"); return true;
+    }catch(e){ lastErr = e; }
+  }
+  throw lastErr || new Error("dataset update failed");
+}
+
+// Confirm THIS version landed by polling the file list until the archive's
+// unique marker appears (GetDatasetStatus stays "READY" from the previous
+// version while processing — racing on it yields stale listings).
+async function verifyStateSaved(user, markerName, bytes){
+  for(let i = 0; i < 30; i++){
+    try{
+      const lf = await api("datasets.DatasetApiService/ListDatasetFiles", { ownerSlug:user, datasetSlug:DS_SLUG, pageSize:500 }, 20000);
+      const files = (lf && lf.datasetFiles) || [];
+      const marker = files.some(x => x.name === markerName);
+      const bin = files.find(x => x.name === "oc-state.bin");
+      if(marker && bin && bin.totalBytes === bytes) return true;
+    }catch(_){}
+    await sleep(3000);
+  }
+  return false;
+}
+
+// Full archive: download finished run's files → dataset (zip + marker) → verify.
+async function archiveState(user, slug){
+  if(!user) user = await resolveUser().catch(() => "");
+  if(!user) return { ok:false, reason:"could not resolve your Kaggle username" };
+  const buf = await downloadStateZip(user, slug);
+  if(buf === null) return { ok:false, reason:"no saved output yet" };
+  if(buf && buf.httpError) return { ok:false, reason:"output download failed (HTTP " + buf.httpError + ")" };
+  if(!(buf instanceof ArrayBuffer) || !buf.byteLength) return { ok:false, reason:"empty output" };
+  try{
+    // .bin on purpose: Kaggle extracts uploaded .zip files into the dataset
+    // tree unpredictably, but stores .bin bytes as-is (verified).
+    const zipToken = await uploadBlobBytes("oc-state.bin", "application/octet-stream", buf);
+    const markerName = "oc-state-marker-" + (crypto.randomUUID ? crypto.randomUUID()
+      : Date.now() + "-" + Math.random().toString(36).slice(2)) + ".txt";
+    const markerBytes = new TextEncoder().encode(markerName);
+    const markerToken = await uploadBlobBytes(markerName, "text/plain", markerBytes);
+    await registerStateBlob(user, [{ token:zipToken }, { token:markerToken }]);
+    const ok = await verifyStateSaved(user, markerName, buf.byteLength);
+    if(ok){ clearPending(); return { ok:true, bytes:buf.byteLength }; }
+    return { ok:false, reason:"uploaded but could not confirm" };
+  }catch(e){ return { ok:false, reason:e.message || "archive failed" }; }
+}
+
+let archiving = false;
+async function archiveIfPending(note){
+  if(archiving || !S.slug || !pendingFor(S.slug)) return;
+  archiving = true;
+  setMsg("Saving your OpenCode state…");
+  const a = await archiveState(S.user, S.slug);
+  archiving = false;
+  if(a.ok){
+    setMsg("OpenCode state saved (" + Math.max(1, Math.round(a.bytes/1024)) + " KB) — the next run restores it automatically.", "ok");
+  } else {
+    clearPending();
+    setMsg("Session state was not saved: " + (a.reason || "unknown error") + ".", "warn");
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
 // Setup (first visit: ask API key + notebook name; after save: hide inputs)
 // ═══════════════════════════════════════════════════════════════════════
 function showSetupForm(focusName){
@@ -342,10 +530,10 @@ function setStatus(dotClass, text){ E.dot.className = "dot" + (dotClass ? " " + 
 // ═══════════════════════════════════════════════════════════════════════
 // Session lifecycle
 // ═══════════════════════════════════════════════════════════════════════
-function buildNotebook(){
+function buildNotebook(user){
   const cell = (src, id) => ({ cell_type:"code", execution_count:null, id, metadata:{}, outputs:[], source:src });
   return {
-    cells:[ cell(CELL1, "bootstrap"), cell(CELL2, "keepalive") ],
+    cells:[ cell(restoreCell(user), "restore"), cell(CELL1, "bootstrap"), cell(CELL2, "keepalive") ],
     metadata:{ kernelspec:{ display_name:"Python 3", language:"python", name:"python3" },
                language_info:{ name:"python", version:"3.10" } },
     nbformat:4, nbformat_minor:5,
@@ -373,14 +561,31 @@ async function start(){
         refreshList();
         return;
       }
+      // Last run ended but its state was never saved (page closed, etc.)?
+      if(st && ["COMPLETE","ERROR"].includes(st) && pendingFor(known)){
+        setMsg("Saving your OpenCode state from the last run…");
+        await archiveIfPending("start");
+      }
+    }
+
+    // The state dataset must exist BEFORE the kernel is created (Kaggle
+    // snapshots dataset sources at creation time).
+    setMsg("Preparing your state storage…");
+    try{ await ensureDataset(S.user); }
+    catch(e){
+      el.startBtn.disabled = false;
+      return setMsg("Could not set up your state storage on Kaggle: " + e.message +
+        ". Nothing was started — please try again in a minute.", "err");
     }
 
     // Existing notebook → push a new VERSION via its slug (a title-only push
     // would fail with 409 "title already in use"). New name → create by title.
+    // The dataset is attached so the restore cell can find saved state.
     const base = {
-      text: JSON.stringify(buildNotebook()),
+      text: JSON.stringify(buildNotebook(S.user)),
       language:"python", kernelType:"notebook",
       isPrivate:true, enableInternet:true,
+      datasetDataSources:[ S.user + "/" + DS_SLUG ],
       kernelExecutionType:"SAVE_AND_RUN_ALL",
     };
     setMsg(known ? "Starting your notebook…" : "Creating your notebook on Kaggle…");
@@ -402,8 +607,11 @@ async function start(){
     S.user = p.user || user; S.slug = p.slug; S.kernelId = push.kernelId || null;
     S.kaggleUrl = push.url || ("https://www.kaggle.com/code/" + S.user + "/" + S.slug);
     slugCache = S.slug;
+    setPending(S.slug);
 
-    setMsg("Notebook created. Starting…");
+    if(push.invalidDatasetSources && push.invalidDatasetSources.length && localStorage.getItem(dsKey(S.user))){
+      setMsg("Note: your saved-state dataset did not attach to this run — OpenCode will start fresh. Try Start again in a minute.", "warn");
+    }
     attach(S.slug, S.kernelId, "");
     refreshList();
   }catch(e){
@@ -466,15 +674,18 @@ async function statusTick(){
     if(S.link){ setStatus("ok", "Ready — your link is above."); E.barFill.style.width = "100%"; }
     else { setStatus("", "Finished."); E.barFill.style.width = "100%"; }
     stopWatching(); E.stopBtn.disabled = true;
+    archiveIfPending();
   } else if(st === "ERROR"){
     E.bar.classList.remove("busy");
     setStatus("err", "Failed. Check the logs below.");
     stopWatching(); E.stopBtn.disabled = true;
+    archiveIfPending();
   } else if(String(st).startsWith("CANCEL")){
     E.bar.classList.remove("busy");
     setStatus("", "Stopped.");
     hideLink();
     stopWatching(); E.stopBtn.disabled = true;
+    archiveIfPending();
     refreshList();
   }
 }
@@ -576,12 +787,28 @@ async function stopSession(slug){
     }
     if(!id) throw new Error("Could not find the session id.");
     await api("CancelKernelSession", { kernelSessionId:id }, 20000);
-    setMsg("Stopped. Your notebook is kept on Kaggle.", "ok");
     hideLink();
     setStatus("", "Stopped.");
     E.stopBtn.disabled = true;
     stopWatching(false); S.running = false;
-    setTimeout(() => { statusTick(); refreshList(); }, 2500);
+    // Wait for the session to fully end (its files are saved as output then),
+    // then archive the OpenCode state to the dataset.
+    setMsg("Stopped. Saving your OpenCode state…");
+    for(let i = 0; i < 20; i++){
+      try{
+        const stt = await statusOf(target);
+        if(stt && (String(stt).startsWith("CANCEL") || stt === "COMPLETE" || stt === "ERROR")) break;
+      }catch(_){}
+      await sleep(2500);
+    }
+    if(pendingFor(target)){
+      const a = await archiveState(S.user, target);
+      if(a.ok) setMsg("Session stopped. OpenCode state saved (" + Math.max(1, Math.round(a.bytes/1024)) + " KB) — the next run restores it automatically.", "ok");
+      else { clearPending(); setMsg("Session stopped, but the state was not saved: " + (a.reason || "unknown") + ".", "warn"); }
+    } else {
+      setMsg("Session stopped. Your notebook is kept on Kaggle.", "ok");
+    }
+    refreshList();
   }catch(e){
     if(e.status === 403){
       setMsg("Kaggle refused to stop this session with your API key.\nOpen the notebook on kaggle.com and stop it from there.", "err");
@@ -664,7 +891,11 @@ async function boot(){
       if(l){ showLink(l.url); setMsg("Your session is still running.", "ok"); }
       else setMsg("Your session is running, but this browser never saw its link. Watch the logs below for it.", "warn");
     } else if(st === "COMPLETE" || st === "ERROR"){
-      setMsg("Last run finished. Press Start session to run it again. Note: Kaggle gives every run fresh files, so OpenCode starts clean.", "warn");
+      const hasState = !!localStorage.getItem(dsKey(user));
+      setMsg(hasState
+        ? "Last run finished. Press Start session to run it again — your saved OpenCode state will be restored."
+        : "Last run finished. Press Start session to run it again.", hasState ? "" : "warn");
+      archiveIfPending();
     } else {
       setMsg("Not running. Press Start session.");
     }
