@@ -326,6 +326,55 @@ async function api(method, body, timeoutMs = 40000){
   throw lastErr || new Error(method + " failed");
 }
 
+const WWW = "https://www.kaggle.com/api/v1";
+
+// Single POST attempt (no retry) against an arbitrary URL.
+async function apiTry(url, body, timeoutMs = 40000){
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try{
+    const r = await fetch(url, {
+      method:"POST",
+      headers:{ "Authorization":"Bearer " + getToken(), "Content-Type":"application/json" },
+      body: JSON.stringify(body || {}),
+      credentials:"omit",
+      signal: ctrl.signal,
+    });
+    const text = await r.text();
+    let data, isJson = true;
+    try{ data = JSON.parse(text); }catch(_){ isJson = false; data = text; }
+    return { ok:r.ok, status:r.status, data, isJson };
+  } finally { clearTimeout(t); }
+}
+
+// Try a list of equivalent routes [{name, url, body?}] until one returns 2xx.
+// Retries transient failures per route (HTML pages, 5xx, 429, network). On
+// total failure the error names every route and what it returned — so the
+// user's next error report pinpoints exactly which routes their network serves.
+async function apiRoute(routes, timeoutMs = 40000){
+  const fails = [];
+  for(const rt of routes){
+    for(let attempt = 0; attempt < 2; attempt++){
+      try{
+        const res = await apiTry(rt.url, rt.body, timeoutMs);
+        if(res.ok) return res.data;
+        const m = !res.isJson
+          ? ("HTML error page (HTTP " + res.status + ")")
+          : ((res.data && res.data.error && res.data.error.message) || (res.data && res.data.message) ||
+             (typeof res.data === "string" ? res.data.slice(0,120) : "") || ("HTTP " + res.status));
+        fails.push(rt.name + ": " + m);
+        const retryable = !res.isJson || res.status >= 500 || res.status === 429;
+        if(!retryable || attempt === 1) break;
+      }catch(e){
+        fails.push(rt.name + ": " + ((e && e.name === "AbortError") ? "timed out" : ((e && e.message) || "network error")));
+        if(attempt === 1) break;
+      }
+      await sleep(1000);
+    }
+  }
+  throw new Error(fails.join(" | ") || "no routes tried");
+}
+
 function parseLogField(raw){
   if(raw == null) return "";
   if(typeof raw !== "string") return String(raw);
@@ -362,12 +411,19 @@ async function ensureDataset(user){
   if(localStorage.getItem(dsKey(user))) return true;
   const token = await uploadBlobBytes("oc-state-placeholder.txt", "text/plain",
     new TextEncoder().encode("placeholder\n"));
-  const resp = await api("datasets.DatasetApiService/CreateDataset", {
-    ownerSlug:user, slug:DS_SLUG, title:DS_TITLE, licenseName:"", isPrivate:true,
-    description:"OpenCode state snapshot (created by the launcher)", files:[{ token }],
-  }, 30000);
-  if(resp && resp.status === "Error" && !/already in use/i.test(resp.error || "")){
-    throw new Error(resp.error || "could not create state dataset");
+  const mkBody = { ownerSlug:user, slug:DS_SLUG, title:DS_TITLE, licenseName:"", isPrivate:true,
+    description:"OpenCode state snapshot (created by the launcher)", files:[{ token }] };
+  try{
+    const resp = await apiRoute([
+      { name:"gateway",  url: GW + "datasets.DatasetApiService/CreateDataset", body: mkBody },
+      { name:"www-rest", url: WWW + "/datasets/create/new", body: mkBody },
+    ], 30000);
+    if(resp && resp.status === "Error" && !/already in use/i.test(resp.error || "")){
+      throw new Error(resp.error || "could not create state dataset");
+    }
+  }catch(e){
+    // a collision (dataset already exists) is success for our purposes
+    if(!/already in use/i.test((e && e.message) || "")) throw e;
   }
   localStorage.setItem(dsKey(user), "1");
   return true;
@@ -390,14 +446,18 @@ async function downloadStateZip(user, slug){
   return lastStatus ? { httpError:lastStatus } : null;
 }
 
-// Upload bytes as a blob; returns the token. The GCS PUT response is
-// CORS-opaque from our origin, but the upload itself lands server-side —
-// success is confirmed afterwards via ListDatasetFiles.
+// Upload bytes as a blob; returns the token. Tries the gateway service, then
+// the classic REST routes (some networks/edges only serve one family). The GCS
+// PUT response is CORS-opaque from our origin, but the upload itself lands
+// server-side — success is confirmed afterwards (marker file / listing).
 async function uploadBlobBytes(name, ctype, buf){
-  const st = await api("blobs.BlobApiService/StartBlobUpload", {
-    type:"DATASET", name, contentType:ctype,
-    contentLength:buf.byteLength, lastModifiedEpochSeconds:Math.floor(Date.now()/1000),
-  }, 30000);
+  const payload = { type:"DATASET", name, contentType:ctype,
+    contentLength:buf.byteLength, lastModifiedEpochSeconds:Math.floor(Date.now()/1000) };
+  const st = await apiRoute([
+    { name:"gateway",  url: GW + "blobs.BlobApiService/StartBlobUpload", body: payload },
+    { name:"www-rest", url: WWW + "/blobs/upload", body: payload },
+    { name:"api-rest", url: "https://api.kaggle.com/v1/blobs/upload", body: payload },
+  ], 30000);
   if(!st || !st.createUrl || !st.token) throw new Error("could not start upload");
   try{
     await fetch(st.createUrl, { method:"PUT", body:buf,
@@ -407,22 +467,27 @@ async function uploadBlobBytes(name, ctype, buf){
 }
 
 // Register uploaded blobs as the dataset's new version: create the dataset the
-// first time, version it afterwards (error-driven: GetDataset is 403 for API tokens).
+// first time, version it afterwards (error-driven: GetDataset is 403 for API
+// tokens, and collisions report HTTP 200 + body status:"Error").
 async function registerStateBlob(user, files){
   const existed = !!localStorage.getItem(dsKey(user));
   const verBody = { versionNotes:"state snapshot", deleteOldVersions:true, files };
   const mkBody  = { ownerSlug:user, slug:DS_SLUG, title:DS_TITLE, licenseName:"", isPrivate:true,
                     description:"OpenCode state snapshot (created by the launcher)", files };
-  const order = existed
-    ? [["datasets.DatasetApiService/CreateDatasetVersion", { ownerSlug:user, datasetSlug:DS_SLUG, body:verBody }],
-       ["datasets.DatasetApiService/CreateDataset", mkBody]]
-    : [["datasets.DatasetApiService/CreateDataset", mkBody],
-       ["datasets.DatasetApiService/CreateDatasetVersion", { ownerSlug:user, datasetSlug:DS_SLUG, body:verBody }]];
+  const createRoutes = [
+    { name:"gateway",  url: GW + "datasets.DatasetApiService/CreateDataset", body: mkBody },
+    { name:"www-rest", url: WWW + "/datasets/create/new", body: mkBody },
+  ];
+  const versionRoutes = [
+    { name:"gateway",  url: GW + "datasets.DatasetApiService/CreateDatasetVersion",
+      body: { ownerSlug:user, datasetSlug:DS_SLUG, body: verBody } },
+    { name:"www-rest", url: WWW + "/datasets/create/version/" + user + "/" + DS_SLUG, body: verBody },
+  ];
+  const order = existed ? [versionRoutes, createRoutes] : [createRoutes, versionRoutes];
   let lastErr = null;
-  for(const [m, body] of order){
+  for(const routes of order){
     try{
-      const resp = await api(m, body, 30000);
-      // CreateDataset/CreateDatasetVersion report failures in the BODY too.
+      const resp = await apiRoute(routes, 30000);
       if(resp && resp.status === "Error"){ lastErr = new Error(resp.error || "dataset error"); continue; }
       localStorage.setItem(dsKey(user), "1"); return true;
     }catch(e){ lastErr = e; }
@@ -430,18 +495,35 @@ async function registerStateBlob(user, files){
   throw lastErr || new Error("dataset update failed");
 }
 
-// Confirm THIS version landed by polling the file list until the archive's
-// unique marker appears (GetDatasetStatus stays "READY" from the previous
-// version while processing — racing on it yields stale listings).
+// Existence proof that works even when the gateway listing is blocked: the
+// download route 302-redirects to a signed URL only when the file is ready.
+// With redirect:"manual" the browser resolves it as an opaqueredirect response
+// (no CORS check on the redirect target) — proof without reading bytes.
+async function markerDownloaded(user, markerName){
+  try{
+    const r = await fetch(WWW + "/datasets/download/" + encodeURIComponent(user) + "/" +
+        encodeURIComponent(DS_SLUG) + "/" + encodeURIComponent(markerName), {
+      headers:{ "Authorization":"Bearer " + getToken() }, credentials:"omit", redirect:"manual",
+    });
+    return r.type === "opaqueredirect" || r.ok;
+  }catch(_){ return false; }
+}
+
+// Confirm THIS version landed: poll until the archive's unique marker proves it,
+// via the gateway file listing when reachable and the download-redirect route
+// as fallback. (GetDatasetStatus keeps showing the PREVIOUS version's READY
+// while processing — never race on it.)
 async function verifyStateSaved(user, markerName, bytes){
   for(let i = 0; i < 30; i++){
     try{
-      const lf = await api("datasets.DatasetApiService/ListDatasetFiles", { ownerSlug:user, datasetSlug:DS_SLUG, pageSize:500 }, 20000);
-      const files = (lf && lf.datasetFiles) || [];
-      const marker = files.some(x => x.name === markerName);
-      const bin = files.find(x => x.name === "oc-state.bin");
-      if(marker && bin && bin.totalBytes === bytes) return true;
+      const res = await apiTry(GW + "datasets.DatasetApiService/ListDatasetFiles",
+        { ownerSlug:user, datasetSlug:DS_SLUG, pageSize:500 }, 20000);
+      if(res.ok){
+        const files = (res.data && res.data.datasetFiles) || [];
+        if(files.some(x => x.name === markerName)) return true;
+      }
     }catch(_){}
+    if(await markerDownloaded(user, markerName)) return true;
     await sleep(3000);
   }
   return false;
