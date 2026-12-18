@@ -572,10 +572,13 @@ async function start(){
     // snapshots dataset sources at creation time).
     setMsg("Preparing your state storage…");
     try{ await ensureDataset(S.user); }
-    catch(e){
-      el.startBtn.disabled = false;
-      return setMsg("Could not set up your state storage on Kaggle: " + e.message +
-        ". Nothing was started — please try again in a minute.", "err");
+    catch(e1){
+      try{ await ensureDataset(S.user); }   // one retry (transient Kaggle hiccups)
+      catch(e2){
+        E.startBtn.disabled = false;
+        return setMsg("Could not set up your state storage on Kaggle: " + e2.message +
+          ". Nothing was started — please try again in a minute.", "err");
+      }
     }
 
     // Existing notebook → push a new VERSION via its slug (a title-only push
