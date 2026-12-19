@@ -103,12 +103,16 @@
         <input id="nbName" type="text" placeholder="e.g. my-opencode" autocomplete="off" spellcheck="false">
       </label>
       <p class="hint">The same name always reuses the same notebook on Kaggle.</p>
+      <label>State name
+        <input id="stateName" type="text" placeholder="(default: your-username-ocm-v1)" autocomplete="off" spellcheck="false">
+      </label>
+      <p class="hint">Files are saved in a private Kaggle dataset with this name. The same name restores them in any notebook; change it for a brand-new session.</p>
       <div class="btnrow"><button class="btn green" id="saveBtn">Save</button></div>
       <p class="msg" id="setupMsg"></p>
     </div>
     <div id="setupDone" hidden>
       <div class="savedrow">
-        <div class="what">Notebook: <b id="doneName"></b><br><span style="color:var(--mut);font-size:13px">API key saved in this browser.</span></div>
+        <div class="what">Notebook: <b id="doneName"></b><span id="doneState" style="color:var(--mut);font-size:13px"></span><br><span style="color:var(--mut);font-size:13px">API key saved in this browser.</span></div>
         <button class="btn small" id="changeBtn">Change</button>
       </div>
     </div>
@@ -160,6 +164,779 @@
   </footer>
 </div>
 
+<script type="text/plain" id="oc-server-src">
+import io, os, re, pty, sys, json, stat, time, uuid, shlex, select, signal, shutil, zipfile
+import hashlib, secrets, threading, subprocess, urllib.request, urllib.error
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+
+KG_USER = __KG_USER__
+KG_TOKEN = __KG_TOKEN__
+DS_SLUG = __DS_SLUG__
+SYNC_INTERVAL = 600
+
+WORK = "/kaggle/working"
+DS_MOUNT = "/kaggle/input/datasets/" + KG_USER + "/" + DS_SLUG
+PORT = 8765
+KEEPALIVE_PID_FILE = "/tmp/oc-keepalive.pid"
+PAIR_PID_FILE = "/tmp/oc-pair-pids.json"
+
+REPO_RAW_BASE = "https://raw.githubusercontent.com/kushalkumarj2006/OpenCode-mobile-web/refs/heads/main"
+RULES_URL = REPO_RAW_BASE + "/RULES.md"
+HANDOFF_TEMPLATE_URL = REPO_RAW_BASE + "/HANDOFF_TEMPLATE.md"
+
+PERSIST_CFG = Path(WORK + "/.config/opencode")
+PERSIST_DATA = Path(WORK + "/.local/share/opencode")
+PERSIST_STATE = Path(WORK + "/.local/state/opencode")
+PERSIST_OPENCODE_HOME = Path(WORK + "/.opencode")
+PERSIST_MCP_AUTH = Path(WORK + "/.mcp-auth")
+ENV_FILE = Path(WORK + "/.opencode-env")
+SETUP_SH = Path(WORK + "/oc-setup.sh")
+SKIP_ENV_FUNCS = {"configure_uv_env", "configure_playwright_env"}
+
+ANSI_RE = re.compile(r"\x1B\[[0-9;?]*[A-Za-z]|\r")
+URL_RE = re.compile(r"https://[^\s]+/auth/connect/[^\s]+")
+IST = timezone(timedelta(hours=5, minutes=30))
+
+CONTROL_TOKEN = secrets.token_hex(12)
+_T0 = time.time()
+_STOP = threading.Event()
+_STATE = {"restored": False, "bootstrap": "pending", "link": "", "tunnel_url": ""}
+
+os.environ.update({
+    "KAGGLE_USERNAME": KG_USER,
+    "KAGGLE_KEY": KG_TOKEN,
+    "XDG_CONFIG_HOME": WORK + "/.config",
+    "XDG_DATA_HOME": WORK + "/.local/share",
+    "XDG_STATE_HOME": WORK + "/.local/state",
+    "OPENCODE_CONFIG_DIR": str(PERSIST_CFG),
+    "NPM_CONFIG_CACHE": "/tmp/npm-cache",
+    "PIP_CACHE_DIR": "/tmp/pip-cache",
+    "NPM_CONFIG_UPDATE_NOTIFIER": "false",
+    "BASH_ENV": str(ENV_FILE),
+})
+
+try:
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse
+    import uvicorn
+except Exception:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "fastapi", "uvicorn"], check=False)
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse
+    import uvicorn
+
+
+# ── bootstrap helpers (inlined OpenCode setup) ─────────────────────────────
+def run_cmd(cmd, *, check=True, env=None, timeout=None):
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
+    lines = []
+    start = time.monotonic()
+    for raw_line in proc.stdout:
+        lines.append(raw_line)
+        if timeout and (time.monotonic() - start) > timeout:
+            proc.kill()
+            raise subprocess.TimeoutExpired(cmd, timeout, output="".join(lines))
+    rc = proc.wait()
+    output = "".join(lines)
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd, output=output)
+    return rc, output
+
+
+def ensure_symlink(link_path, target):
+    link_path = Path(link_path)
+    target = Path(target)
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink():
+        if os.readlink(link_path) == str(target):
+            return
+        link_path.unlink()
+    elif link_path.exists():
+        shutil.rmtree(link_path)
+    link_path.symlink_to(target)
+
+
+def fetch_text(url, timeout=30.0):
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return resp.read().decode("utf-8")
+
+
+def load_env_from_oc_setup(setup_sh, env_file):
+    if not setup_sh.exists():
+        return []
+    script = (
+        "source %s >/dev/null 2>&1 || exit 0\n" % shlex.quote(str(setup_sh)) +
+        "for fn in $(declare -F | awk '{print $3}' | grep -E '^configure_.*_env$'); do\n"
+        "  case \"$fn\" in\n"
+        "    " + "|".join(sorted(SKIP_ENV_FUNCS)) + ") continue ;;\n"
+        "  esac\n"
+        "  \"$fn\" >/dev/null 2>&1 || true\n"
+        "done\n"
+        "env -0\n"
+    )
+    res = subprocess.run(["bash", "-c", script], capture_output=True, env=os.environ.copy(), timeout=15)
+    if res.returncode != 0 or not res.stdout:
+        return []
+    loaded = {}
+    for entry in res.stdout.split(b"\0"):
+        if b"=" not in entry:
+            continue
+        k_b, v_b = entry.split(b"=", 1)
+        k = k_b.decode("utf-8", errors="ignore")
+        v = v_b.decode("utf-8", errors="ignore")
+        if k in ("_", "SHLVL", "PWD", "OLDPWD"):
+            continue
+        if v and os.environ.get(k) != v:
+            loaded[k] = v
+    if not loaded:
+        return []
+    os.environ.update(loaded)
+    existing = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
+    existing_lines = [ln for ln in existing.splitlines() if not any(ln.startswith("export %s=" % k) for k in loaded)]
+    for k, v in loaded.items():
+        existing_lines.append("export %s=%s" % (k, shlex.quote(v)))
+    env_file.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
+    return sorted(loaded.keys())
+
+
+def _sync_configs(workspace_dir, warnings):
+    rules_file = PERSIST_CFG / "RULES.md"
+    if not rules_file.exists():
+        try:
+            rules_file.write_text(fetch_text(RULES_URL), encoding="utf-8")
+        except Exception as e:
+            warnings.append("Could not fetch RULES.md: %r" % (e,))
+    if rules_file.exists():
+        ws_rules = workspace_dir / "RULES.md"
+        if not ws_rules.exists() and not ws_rules.is_symlink():
+            ws_rules.symlink_to(rules_file)
+    template_file = PERSIST_CFG / "HANDOFF_TEMPLATE.md"
+    try:
+        template_file.write_text(fetch_text(HANDOFF_TEMPLATE_URL), encoding="utf-8")
+    except Exception as e:
+        warnings.append("Could not fetch HANDOFF_TEMPLATE.md: %r" % (e,))
+    cfg_file = PERSIST_CFG / "opencode.json"
+    if cfg_file.exists():
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception:
+            shutil.copy2(cfg_file, PERSIST_CFG / "opencode.json.bak")
+            data = {}
+    else:
+        data = {}
+    data["$schema"] = "https://opencode.ai/config.json"
+    existing = data.get("instructions")
+    if isinstance(existing, str):
+        items = [existing] if existing else []
+    elif isinstance(existing, list):
+        items = [x for x in existing if isinstance(x, str)]
+    else:
+        items = []
+    if str(rules_file) not in items:
+        items.append(str(rules_file))
+    data["instructions"] = items
+    tmp_cfg = PERSIST_CFG / "opencode.json.tmp"
+    tmp_cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp_cfg, 0o600)
+    os.replace(tmp_cfg, cfg_file)
+
+
+def _pair_pids():
+    try:
+        return [int(x) for x in json.load(open(PAIR_PID_FILE))]
+    except Exception:
+        return []
+
+
+def _add_pair_pid(pid):
+    pids = _pair_pids()
+    pids.append(pid)
+    try:
+        json.dump(pids, open(PAIR_PID_FILE, "w"))
+    except Exception:
+        pass
+
+
+def newremote(timeout=60.0, print_link=True):
+    env = os.environ.copy()
+    env.setdefault("XDG_CONFIG_HOME", WORK + "/.config")
+    env.setdefault("XDG_DATA_HOME", WORK + "/.local/share")
+    env.setdefault("XDG_STATE_HOME", WORK + "/.local/state")
+    env.setdefault("OPENCODE_CONFIG_DIR", str(PERSIST_CFG))
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        ["opencode", "pair", "--remote", "--yes"],
+        stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env, close_fds=True,
+    )
+    os.close(slave_fd)
+    url = ""
+    raw_buf = ""
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master_fd], [], [], 0.5)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+                except OSError:
+                    chunk = ""
+                if chunk:
+                    raw_buf += chunk
+                    m = URL_RE.search(ANSI_RE.sub("", raw_buf))
+                    if m:
+                        url = m.group(0)
+                        break
+            if proc.poll() is not None:
+                break
+    finally:
+        if proc.poll() is None:
+            end_drain = time.monotonic() + 1.0
+            while time.monotonic() < end_drain and proc.poll() is None:
+                ready, _, _ = select.select([master_fd], [], [], 0.1)
+                if ready:
+                    try:
+                        os.read(master_fd, 4096)
+                    except OSError:
+                        break
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+    if url:
+        _add_pair_pid(proc.pid)
+    else:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            rc = "timeout-killed"
+        else:
+            rc = proc.returncode
+        clean = ANSI_RE.sub("", raw_buf).strip()
+        print("PAIR-FAIL rc=%s output=%s" % (rc, clean[-1000:] if clean else "(empty)"), flush=True)
+    if print_link:
+        if url:
+            print("Remote link: " + url, flush=True)
+        else:
+            print("Remote link: FAILED (could not detect pairing URL)", flush=True)
+    return url
+
+
+# ── Kaggle REST (same blob/version flow the site uses) ─────────────────────
+def _post_json(url, body, timeout=90):
+    data = json.dumps(body).encode("utf-8")
+    last = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, data=data, headers={
+                "Authorization": "Bearer " + KG_TOKEN,
+                "Content-Type": "application/json",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                txt = r.read().decode("utf-8", "replace")
+            try:
+                return json.loads(txt)
+            except Exception:
+                last = RuntimeError("non-JSON response: " + txt[:200])
+        except urllib.error.HTTPError as e:
+            code = getattr(e, "code", 0)
+            try:
+                detail = e.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                detail = ""
+            last = RuntimeError("HTTP %s: %s" % (code, detail))
+            if code < 500 and code != 429:
+                raise last
+        except Exception as e:
+            last = e
+        time.sleep(2 * (attempt + 1))
+    raise last
+
+
+def _kaggle(service_path, body, timeout=90):
+    return _post_json("https://api.kaggle.com/v1/" + service_path, body, timeout)
+
+
+def _upload_blob(name, ctype, data):
+    st = _kaggle("blobs.BlobApiService/StartBlobUpload", {
+        "type": "DATASET",
+        "name": name,
+        "contentType": ctype,
+        "contentLength": len(data),
+        "lastModifiedEpochSeconds": int(time.time()),
+    })
+    token = (st or {}).get("token")
+    url = (st or {}).get("createUrl")
+    if not token or not url:
+        raise RuntimeError("StartBlobUpload failed: %r" % (st,))
+    last = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, data=data, method="PUT", headers={"Content-Type": ctype})
+            with urllib.request.urlopen(req, timeout=600) as r:
+                r.read()
+            return token
+        except Exception as e:
+            last = e
+            time.sleep(2)
+    raise last
+
+
+def _push_dataset(files):
+    body = {"versionNotes": "state checkpoint", "deleteOldVersions": True, "files": files}
+    try:
+        _kaggle("datasets.DatasetApiService/CreateDatasetVersion",
+                {"ownerSlug": KG_USER, "datasetSlug": DS_SLUG, "body": body})
+        return
+    except Exception:
+        mk = {"ownerSlug": KG_USER, "slug": DS_SLUG, "title": DS_SLUG, "licenseName": "",
+              "isPrivate": True, "description": "OpenCode state snapshot", "files": files}
+        resp = _kaggle("datasets.DatasetApiService/CreateDataset", mk)
+        if resp and resp.get("status") == "Error" and "already in use" not in str(resp.get("error", "")).lower():
+            raise RuntimeError(str(resp.get("error")))
+
+
+def _verify_marker(marker, tries=30, delay=2.0):
+    for i in range(tries):
+        try:
+            res = _kaggle("datasets.DatasetApiService/ListDatasetFiles",
+                          {"ownerSlug": KG_USER, "datasetSlug": DS_SLUG, "pageSize": 500})
+            files = (res or {}).get("datasetFiles") or []
+            if any((f.get("name") == marker) for f in files):
+                return True
+        except Exception:
+            pass
+        time.sleep(delay)
+    return False
+
+
+# ── persistence: restore at startup, periodic + final dataset checkpoints ──
+_SYNC_LOCK = threading.Lock()
+_SYNC_LAST = {"hash": "", "ok": False, "at": 0, "files": 0, "bytes": 0, "err": ""}
+
+
+def restore_state():
+    src = None
+    for i in range(20):
+        if os.path.isdir(DS_MOUNT):
+            cand = os.path.join(DS_MOUNT, "oc-state.bin")
+            if os.path.isfile(cand):
+                src = cand
+                break
+            for f in sorted(os.listdir(DS_MOUNT)):
+                if f.endswith(".bin"):
+                    src = os.path.join(DS_MOUNT, f)
+                    break
+            if src:
+                break
+        time.sleep(1)
+    if src:
+        with zipfile.ZipFile(src) as z:
+            members = [m for m in z.namelist() if not m.endswith("/")]
+            z.extractall(WORK)
+        print("RESTORED-PREVIOUS-STATE: %d files" % len(members), flush=True)
+        return True
+    if os.path.isdir(DS_MOUNT):
+        print("RESTORE: no saved state (fresh start)", flush=True)
+    else:
+        print("RESTORE: dataset not mounted (fresh start)", flush=True)
+    return False
+
+
+def _manifest_hash(root):
+    h = hashlib.md5()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for fn in sorted(filenames):
+            p = os.path.join(dirpath, fn)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            rel = os.path.relpath(p, root)
+            if rel == "__notebook__.ipynb":
+                continue
+            h.update(("%s|%d|%d\n" % (rel, st.st_size, int(st.st_mtime))).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _build_state_zip():
+    zbuf = io.BytesIO()
+    n = 0
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
+        for dirpath, dirnames, filenames in os.walk(WORK):
+            dirnames.sort()
+            for fn in sorted(filenames):
+                p = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                rel = os.path.relpath(p, WORK)
+                if rel == "__notebook__.ipynb":
+                    continue
+                try:
+                    z.write(p, rel)
+                    n += 1
+                except Exception:
+                    pass
+    return zbuf.getvalue(), n
+
+
+def push_state(reason="checkpoint", force=False, wait_lock=0):
+    # wait_lock>0 blocks until the lock frees (used by /stop so a periodic sync
+    # in progress can't cause the FINAL save to be skipped -> state loss).
+    if wait_lock > 0:
+        acquired = _SYNC_LOCK.acquire(blocking=True, timeout=wait_lock)
+    else:
+        acquired = _SYNC_LOCK.acquire(blocking=False)
+    if not acquired:
+        return False
+    try:
+        h = _manifest_hash(WORK)
+        if not force and _SYNC_LAST["ok"] and h == _SYNC_LAST["hash"]:
+            return False
+        print("SYNC-STARTED: " + reason, flush=True)
+        data, nfiles = _build_state_zip()
+        marker = "oc-state-marker-%s.txt" % uuid.uuid4()
+        t_zip = _upload_blob("oc-state.bin", "application/octet-stream", data)
+        t_mk = _upload_blob(marker, "text/plain", marker.encode("utf-8"))
+        _push_dataset([{"token": t_zip}, {"token": t_mk}])
+        if not _verify_marker(marker):
+            raise RuntimeError("uploaded but could not confirm")
+        _SYNC_LAST.update(hash=h, ok=True, at=time.time(), files=nfiles, bytes=len(data), err="")
+        print("SYNC-SAVED: %d files, %d KB (%s)" % (nfiles, len(data) // 1024, reason), flush=True)
+        return True
+    except Exception as e:
+        _SYNC_LAST["ok"] = False
+        _SYNC_LAST["err"] = repr(e)
+        print("SYNC-ERROR:", repr(e), flush=True)
+        return False
+    finally:
+        _SYNC_LOCK.release()
+
+
+def _sync_loop():
+    while not _STOP.wait(SYNC_INTERVAL):
+        try:
+            push_state("auto")
+        except Exception as e:
+            print("SYNC-ERROR:", repr(e), flush=True)
+
+
+# ── bootstrap: full OpenCode setup, runs once at server startup ────────────
+def bootstrap():
+    session_folder = datetime.now(IST).strftime("%d%m%y%I%M%p")
+    workspace_dir = Path(WORK + "/OCMobile") / session_folder
+    warnings = []
+    opencode_ver = "unknown"
+
+    subprocess.run(["pkill", "-f", "opencode pair --remote"], capture_output=True)
+    if shutil.which("opencode"):
+        subprocess.run(["opencode", "service", "stop"], capture_output=True)
+    for d in (PERSIST_CFG, PERSIST_DATA, PERSIST_STATE, PERSIST_OPENCODE_HOME, PERSIST_MCP_AUTH,
+              workspace_dir, Path("/tmp/npm-cache"), Path("/tmp/pip-cache")):
+        d.mkdir(parents=True, exist_ok=True)
+    ensure_symlink(Path("/root/.config/opencode"), PERSIST_CFG)
+    ensure_symlink(Path("/root/.local/share/opencode"), PERSIST_DATA)
+    ensure_symlink(Path("/root/.local/state/opencode"), PERSIST_STATE)
+    ensure_symlink(Path("/root/.opencode"), PERSIST_OPENCODE_HOME)
+    ensure_symlink(Path("/root/.mcp-auth"), PERSIST_MCP_AUTH)
+    print("BOOTSTRAP [1/7] persistent directories & symlinks ready", flush=True)
+
+    run_cmd(["npm", "install", "-g", "--silent", "--no-fund", "--no-audit", "@opencode/cli"])
+    _, ver_out = run_cmd(["opencode", "--version"])
+    opencode_ver = ver_out.strip()
+    print("BOOTSTRAP [2/7] opencode installed: " + opencode_ver, flush=True)
+
+    _sync_configs(workspace_dir, warnings)
+    print("BOOTSTRAP [3/7] configs synced", flush=True)
+
+    env_pairs = [
+        ("XDG_CONFIG_HOME", WORK + "/.config"),
+        ("XDG_DATA_HOME", WORK + "/.local/share"),
+        ("XDG_STATE_HOME", WORK + "/.local/state"),
+        ("OPENCODE_CONFIG_DIR", str(PERSIST_CFG)),
+        ("NPM_CONFIG_CACHE", "/tmp/npm-cache"),
+        ("PIP_CACHE_DIR", "/tmp/pip-cache"),
+        ("BASH_ENV", str(ENV_FILE)),
+    ]
+    ENV_FILE.write_text("\n".join("export %s=%s" % (k, shlex.quote(v)) for k, v in env_pairs) + "\n", encoding="utf-8")
+    os.chmod(ENV_FILE, 0o600)
+    try:
+        etc_env = Path("/etc/environment")
+        existing_etc = etc_env.read_text(encoding="utf-8").splitlines() if etc_env.exists() else []
+        etc_map = {}
+        for line in existing_etc:
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                etc_map[k.strip()] = v.strip()
+        for k, v in env_pairs:
+            etc_map[k] = '"%s"' % v
+        etc_env.write_text("\n".join("%s=%s" % (k, v) for k, v in etc_map.items()) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        bashrc = Path("/root/.bashrc")
+        existing_lines = bashrc.read_text(encoding="utf-8").splitlines() if bashrc.exists() else []
+        source_line = 'if [ -f "%s" ]; then source "%s"; fi' % (ENV_FILE, ENV_FILE)
+        if source_line not in existing_lines:
+            existing_lines.insert(0, source_line)
+        bashrc.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    print("BOOTSTRAP [4/7] env file & shell profiles updated", flush=True)
+
+    if not SETUP_SH.exists():
+        SETUP_SH.write_text(
+            "#!/usr/bin/env bash\n"
+            "# Persistent environment & OpenCode global setup commands.\n"
+            "# Append verified commands below — never overwrite existing content.\n\n",
+            encoding="utf-8",
+        )
+    os.chmod(SETUP_SH, 0o755)
+    rc_setup, _ = run_cmd(["bash", str(SETUP_SH)], check=False)
+    if rc_setup != 0:
+        warnings.append("oc-setup.sh exited with code %d" % rc_setup)
+    loaded_vars = load_env_from_oc_setup(SETUP_SH, ENV_FILE)
+    if loaded_vars:
+        print("BOOTSTRAP [5/7] exported env vars: " + ", ".join(loaded_vars), flush=True)
+    else:
+        print("BOOTSTRAP [5/7] oc-setup.sh replayed", flush=True)
+
+    os.chdir(workspace_dir)
+    if subprocess.run(["pgrep", "-f", "opencode.*serve"], capture_output=True).returncode != 0:
+        (PERSIST_STATE / "service.json").unlink(missing_ok=True)
+        (PERSIST_DATA / "service.json").unlink(missing_ok=True)
+    run_cmd(["opencode", "service", "restart"], env=os.environ.copy())
+    print("BOOTSTRAP [6/7] opencode service started", flush=True)
+
+    remote_url = newremote(timeout=60.0, print_link=False)
+    print("BOOTSTRAP [7/7] pairing link generated", flush=True)
+
+    print("----------------------------------------", flush=True)
+    print("OpenCode:    " + opencode_ver, flush=True)
+    print("Workspace:   " + str(workspace_dir), flush=True)
+    print("Remote link: " + (remote_url or "FAILED"), flush=True)
+    print("----------------------------------------", flush=True)
+    for w in warnings:
+        print("WARNING: " + w, flush=True)
+    return remote_url
+
+
+# ── FastAPI control server ─────────────────────────────────────────────────
+app = FastAPI()
+
+
+def _ok(request):
+    return request.headers.get("x-control-token") == CONTROL_TOKEN
+
+
+@app.middleware("http")
+async def _cors(request, call_next):
+    if request.method == "OPTIONS":
+        return JSONResponse({"ok": True}, status_code=200, headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, X-Control-Token",
+            "Access-Control-Max-Age": "86400",
+        })
+    resp = await call_next(request)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
+@app.get("/status")
+def get_status(request: Request):
+    if not _ok(request):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    return {
+        "ok": True,
+        "uptime": round(time.time() - _T0, 1),
+        "dataset": KG_USER + "/" + DS_SLUG,
+        "restored": _STATE["restored"],
+        "bootstrap": _STATE["bootstrap"],
+        "link": _STATE["link"],
+        "sync": {"at": _SYNC_LAST["at"], "ok": _SYNC_LAST["ok"],
+                 "files": _SYNC_LAST["files"], "bytes": _SYNC_LAST["bytes"],
+                 "err": _SYNC_LAST["err"]},
+    }
+
+
+@app.get("/health")
+def health():
+    # unauthenticated liveness probe used by the tunnel watchdog
+    return {"ok": True}
+
+
+@app.post("/newurl")
+def newurl(request: Request):
+    if not _ok(request):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    try:
+        url = newremote(timeout=60.0, print_link=False)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": repr(e)}, status_code=500)
+    if not url:
+        return JSONResponse({"ok": False, "error": "no pairing URL within 60s"}, status_code=500)
+    print("NEWLINK-URL: " + url, flush=True)
+    return {"ok": True, "url": url}
+
+
+def _bye():
+    time.sleep(1.5)
+    try:
+        subprocess.run("opentunnel down >/dev/null 2>&1", shell=True, timeout=15)
+    except Exception:
+        pass
+    pid = None
+    try:
+        pid = int(open(KEEPALIVE_PID_FILE).read().strip())
+    except Exception:
+        pass
+    killed = False
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            killed = True
+        for _ in range(10):
+            if killed:
+                break
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.2)
+            except OSError:
+                killed = True
+        if not killed:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed = True
+            except OSError:
+                killed = True
+    if not killed:
+        try:
+            subprocess.run(["pkill", "-f", "^sleep 43200$"], timeout=10)
+        except Exception:
+            pass
+    _STOP.set()
+
+
+@app.post("/stop")
+def stop(request: Request):
+    if not _ok(request):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    print("STOP-ACK", flush=True)
+    try:
+        for pid in _pair_pids():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        time.sleep(0.4)
+        for pid in _pair_pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            subprocess.run("opencode service stop >/dev/null 2>&1", shell=True, timeout=30)
+        except Exception:
+            pass
+        time.sleep(0.5)
+        saved = push_state("stop", force=True, wait_lock=25)
+        threading.Thread(target=_bye, daemon=False).start()
+        return {"ok": True, "saved": bool(saved)}
+    except Exception as e:
+        print("STOP-ERROR:", repr(e), flush=True)
+        return JSONResponse({"ok": False, "error": repr(e)}, status_code=500)
+
+
+def _start_tunnel():
+    os.environ["PATH"] = "/tmp/ot-node/bin:" + os.environ.get("PATH", "")
+    try:
+        subprocess.run(["opentunnel", "down"], capture_output=True, timeout=15)
+    except Exception:
+        pass
+    rc, out = run_cmd(["opentunnel", "route", "add", str(PORT)], check=False, timeout=180)
+    m = re.search(r"https://[A-Za-z0-9.-]+\.opentunnel\.xyz", out)
+    if m:
+        url = m.group(0)
+        _STATE["tunnel_url"] = url
+        print("OTUNNEL-URL: " + url, flush=True)
+        return url
+    print("CONTROL-ERROR: opentunnel route failed: " + out[-200:], flush=True)
+    return None
+
+
+def _tunnel_watchdog():
+    # opentunnel free routes drop periodically. Health-check the live URL
+    # through the tunnel itself; after 2 consecutive failures, tear it down and
+    # re-route, printing a fresh OTUNNEL-URL: for the site to pick up (last match).
+    fails = 0
+    while not _STOP.wait(20):
+        url = _STATE.get("tunnel_url")
+        if not url:
+            _start_tunnel()
+            fails = 0
+            continue
+        ok = False
+        try:
+            req = urllib.request.Request(url + "/health", method="GET")
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                ok = (resp.status == 200)
+        except Exception:
+            ok = False
+        if ok:
+            fails = 0
+            continue
+        fails += 1
+        if fails >= 2:
+            print("OTUNNEL-RECONNECTING", flush=True)
+            _start_tunnel()
+            fails = 0
+
+
+def startup():
+    print("CONTROL-TOKEN: " + CONTROL_TOKEN, flush=True)
+    os.environ["PATH"] = "/tmp/ot-node/bin:" + os.environ.get("PATH", "")
+    try:
+        run_cmd(["npm", "install", "-g", "--prefix", "/tmp/ot-node", "opentunnel"], check=False)
+    except Exception as e:
+        print("CONTROL-ERROR: opentunnel install: " + repr(e), flush=True)
+    _start_tunnel()
+    threading.Thread(target=_tunnel_watchdog, daemon=True).start()
+    try:
+        _STATE["restored"] = restore_state()
+    except Exception as e:
+        print("RESTORE-ERROR:", repr(e), flush=True)
+    try:
+        _STATE["bootstrap"] = "running"
+        _STATE["link"] = bootstrap()
+        _STATE["bootstrap"] = "done"
+    except Exception as e:
+        _STATE["bootstrap"] = "error"
+        print("BOOTSTRAP-ERROR:", repr(e), flush=True)
+    threading.Thread(target=_sync_loop, daemon=True).start()
+    print("CONTROL-READY", flush=True)
+
+
+cfg = uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning")
+server = uvicorn.Server(cfg)
+threading.Thread(target=server.run, daemon=True).start()
+time.sleep(2)
+threading.Thread(target=startup, daemon=True).start()
+while not _STOP.is_set():
+    time.sleep(1)
+</script>
+
 <script>
 "use strict";
 // ═══════════════════════════════════════════════════════════════════════
@@ -167,203 +944,77 @@
 // ═══════════════════════════════════════════════════════════════════════
 const GW       = "https://api.kaggle.com/v1/kernels.KernelsApiService/";
 const SSE_BASE = "https://api.kaggle.com/v1/kernels/logs/stream/";
-const BOOTSTRAP_URL = "https://raw.githubusercontent.com/kushalkumarj2006/OpenCode-mobile-web/main/main.py";
-const LS_TOKEN = "ocl_token", LS_NAME = "ocl_name", LS_LINKS = "ocl_links";
+const LS_TOKEN = "ocl_token", LS_NAME = "ocl_name", LS_LINKS = "ocl_links", LS_STATE = "ocl_state";
 const LINK_RE  = /https?:\/\/\S+\/auth\/connect\/\S+/;
 const STATUS_MS = 4000;
 
-// Cell 1 — bootstrap (runs main.py from GitHub, untouched).
-const CELL1 =
-  'import urllib.request\n' +
-  'exec(urllib.request.urlopen("' + BOOTSTRAP_URL + '", timeout=30).read())\n';
+// ── Single notebook cell: launcher for the FastAPI control server ────────
+// The cell starts the server process (code inlined above in #oc-server-src,
+// with the visitor's username/token/state slug injected at push time), pumps
+// the server's log lines into the cell output (so the site still scrapes
+// OTUNNEL-URL / CONTROL-TOKEN / Remote link from SSE), and holds the session
+// open with a foreground `sleep 43200` keepalive. /stop ends the session by
+// killing that keepalive (PID in /tmp/oc-keepalive.pid) -> cell returns ->
+// notebook COMPLETE.
+function serverTemplate(){
+  const el = document.getElementById("oc-server-src");
+  return (el && el.textContent) || "";
+}
+function buildServerSrc(user, token, dsSlug){
+  const py = (v) => JSON.stringify(String(v));
+  return serverTemplate()
+    .replace(/__KG_USER__/g, () => py(user))
+    .replace(/__KG_TOKEN__/g, () => py(token))
+    .replace(/__DS_SLUG__/g, () => py(dsSlug));
+}
+function buildCell(user, token, dsSlug){
+  const serverSrc = buildServerSrc(user, token, dsSlug);
+  return [
+    'import subprocess, sys, threading\n',
+    '\n',
+    'SERVER_SRC = ' + JSON.stringify(serverSrc) + '\n',
+    'open("/tmp/oc_server.py", "w").write(SERVER_SRC)\n',
+    '\n',
+    'keep = subprocess.Popen(["sleep", "43200"])\n',
+    'open("/tmp/oc-keepalive.pid", "w").write(str(keep.pid))\n',
+    '\n',
+    'srv = subprocess.Popen([sys.executable, "-u", "/tmp/oc_server.py"],\n',
+    '    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)\n',
+    'open("/tmp/oc-server.pid", "w").write(str(srv.pid))\n',
+    '\n',
+    'def _pump():\n',
+    '    try:\n',
+    '        for line in srv.stdout:\n',
+    '            print(line.rstrip("\\n"), flush=True)\n',
+    '    except Exception:\n',
+    '        pass\n',
+    '\n',
+    'threading.Thread(target=_pump, daemon=True).start()\n',
+    'keep.wait()\n',
+    'print("KEEPALIVE-DONE", flush=True)\n',
+  ].join("");
+}
 
-// Cell 3 — control server AND keep-alive in one: a token-gated FastAPI app on
-// port 8765, exposed via opentunnel (URL printed as OTUNNEL-URL for the site).
-// /newlink mints a fresh OpenCode pairing link; /stop ends the cell gracefully
-// (SIGINT → uvicorn shutdown → cell returns → ALL cells done → session
-// COMPLETE → Kaggle persists files → the site archives state). If the control
-// stack fails, it falls back to a plain 12h sleep keep-alive.
-const CELL_CONTROL =
-  'import os, re, secrets, subprocess, sys, threading, time\n' +
-  '\n' +
-  'def _sh(cmd, timeout=900):\n' +
-  '    try:\n' +
-  '        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)\n' +
-  '        return p.returncode, (p.stdout or "") + (p.stderr or "")\n' +
-  '    except Exception as e:\n' +
-  '        return -1, str(e)\n' +
-  '\n' +
-  'CONTROL_TOKEN = secrets.token_hex(12)\n' +
-  'PORT = 8765\n' +
-  '_T0 = time.time()\n' +
-  '_STOP = threading.Event()\n' +
-  'server = None\n' +
-  'try:\n' +
-  '    print("CONTROL-SETUP: installing fastapi, uvicorn, opentunnel ...", flush=True)\n' +
-  '    _sh("pip install -q fastapi uvicorn")\n' +
-  '    try:\n' +
-  '        import fastapi, uvicorn\n' +
-  '    except Exception:\n' +
-  '        _sh("python3 -m pip install -q fastapi uvicorn")\n' +
-  '        try:\n' +
-  '            import fastapi, uvicorn\n' +
-  '        except Exception:\n' +
-  '            _sh("pip install -q --break-system-packages fastapi uvicorn")\n' +
-  '    _sh("npm install -g --prefix /tmp/ot-node opentunnel")\n' +
-  '    os.environ["PATH"] = "/tmp/ot-node/bin:" + os.environ.get("PATH", "")\n' +
-  '    print("CONTROL-TOKEN: " + CONTROL_TOKEN, flush=True)\n' +
-  '    rc, out = _sh("opentunnel route add %d" % PORT, timeout=180)\n' +
-  '    m = re.search(r"https://[A-Za-z0-9.-]+\\.opentunnel\\.xyz", out)\n' +
-  '    if not m:\n' +
-  '        raise RuntimeError("opentunnel route failed: " + out[-200:])\n' +
-  '    print("OTUNNEL-URL: " + m.group(0), flush=True)\n' +
-  '\n' +
-  '    from fastapi import FastAPI, Request\n' +
-  '    from fastapi.responses import JSONResponse\n' +
-  '    import uvicorn\n' +
-  '\n' +
-  '    app = FastAPI()\n' +
-  '\n' +
-  '    def _ok(request):\n' +
-  '        return request.headers.get("x-control-token") == CONTROL_TOKEN\n' +
-  '\n' +
-  '    @app.middleware("http")\n' +
-  '    async def _cors(request, call_next):\n' +
-  '        if request.method == "OPTIONS":\n' +
-  '            return JSONResponse({"ok": True}, status_code=200, headers={\n' +
-  '                "Access-Control-Allow-Origin": "*",\n' +
-  '                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",\n' +
-  '                "Access-Control-Allow-Headers": "Content-Type, X-Control-Token",\n' +
-  '                "Access-Control-Max-Age": "86400"})\n' +
-  '        resp = await call_next(request)\n' +
-  '        resp.headers["Access-Control-Allow-Origin"] = "*"\n' +
-  '        return resp\n' +
-  '\n' +
-  '    @app.get("/status")\n' +
-  '    def get_status(request: Request):\n' +
-  '        if not _ok(request): return JSONResponse({"ok": False}, status_code=401)\n' +
-  '        return {"ok": True, "uptime": round(time.time() - _T0, 1)}\n' +
-  '\n' +
-  '    @app.post("/newlink")\n' +
-  '    def newlink(request: Request):\n' +
-  '        if not _ok(request): return JSONResponse({"ok": False}, status_code=401)\n' +
-  '        import pty, select\n' +
-  '        env = os.environ.copy()\n' +
-  '        env.setdefault("XDG_CONFIG_HOME", "/kaggle/working/.config")\n' +
-  '        env.setdefault("XDG_DATA_HOME", "/kaggle/working/.local/share")\n' +
-  '        env.setdefault("XDG_STATE_HOME", "/kaggle/working/.local/state")\n' +
-  '        env.setdefault("OPENCODE_CONFIG_DIR", "/kaggle/working/.config/opencode")\n' +
-  '        master_fd, slave_fd = pty.openpty()\n' +
-  '        proc = subprocess.Popen(["opencode", "pair", "--remote", "--yes"],\n' +
-  '            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env, close_fds=True)\n' +
-  '        os.close(slave_fd)\n' +
-  '        ANSI = re.compile(r"\\x1B\\[[0-9;?]*[A-Za-z]|\\r")\n' +
-  '        URLRE = re.compile(r"https://\\S+/auth/connect/\\S+")\n' +
-  '        url, raw, t0 = "", "", time.time()\n' +
-  '        try:\n' +
-  '            while time.time() - t0 < 60:\n' +
-  '                rdy, _, _ = select.select([master_fd], [], [], 0.5)\n' +
-  '                if rdy:\n' +
-  '                    try: chunk = os.read(master_fd, 4096).decode("utf-8", "replace")\n' +
-  '                    except OSError: chunk = ""\n' +
-  '                    if chunk:\n' +
-  '                        raw += chunk\n' +
-  '                        mm = URLRE.search(ANSI.sub("", raw))\n' +
-  '                        if mm: url = mm.group(0); break\n' +
-  '                if proc.poll() is not None: break\n' +
-  '        finally:\n' +
-  '            try: os.close(master_fd)\n' +
-  '            except OSError: pass\n' +
-  '        if not url:\n' +
-  '            try: proc.kill()\n' +
-  '            except Exception: pass\n' +
-  '        if url:\n' +
-  '            print("NEWLINK-URL: " + url, flush=True)\n' +
-  '            return {"ok": True, "url": url}\n' +
-  '        return {"ok": False, "error": "no pairing URL within 60s"}\n' +
-  '\n' +
-  '    @app.post("/stop")\n' +
-  '    def stop(request: Request):\n' +
-  '        if not _ok(request): return JSONResponse({"ok": False}, status_code=401)\n' +
-  '        print("STOP-ACK", flush=True)\n' +
-  '        def _die():\n' +
-  '            time.sleep(1.0)\n' +
-  '            try:\n' +
-  '                subprocess.run("opencode service stop >/dev/null 2>&1 ; opentunnel down >/dev/null 2>&1", shell=True, timeout=30)\n' +
-  '            except Exception:\n' +
-  '                pass\n' +
-  '            try:\n' +
-  '                if server is not None: server.should_exit = True\n' +
-  '            except Exception:\n' +
-  '                pass\n' +
-  '            _STOP.set()   # main loop exits → cell RETURNS → all cells done → session COMPLETE\n' +
-  '        threading.Timer(0.3, _die).start()\n' +
-  '        return {"ok": True}\n' +
-  '\n' +
-  '    cfg = uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning")\n' +
-  '    server = uvicorn.Server(cfg)\n' +
-  '    def _serve():\n' +
-  '        try:\n' +
-  '            server.run()\n' +
-  '        except Exception as e:\n' +
-  '            print("CONTROL-SERVER-ERR:", repr(e), flush=True)\n' +
-  '    threading.Thread(target=_serve, daemon=True).start()\n' +
-  '    time.sleep(3)\n' +
-  '    print("CONTROL-READY", flush=True)\n' +
-  '\n' +
-  '    while not _STOP.is_set():\n' +
-  '        time.sleep(1)          # keep-alive: the cell stays alive while the server runs\n' +
-  '    print("CONTROL-STOPPED", flush=True)\n' +
-  'except Exception as e:\n' +
-  '    print("CONTROL-ERROR:", repr(e), flush=True)\n' +
-  '    time.sleep(12 * 3600)   # fallback keep-alive: session (and OpenCode) stay up\n';
+// ── State dataset: OpenCode files live in a private per-user Kaggle dataset
+//    named by the editable "state name" (default <username>-ocm-v1). Any
+//    notebook that pushes with the same state name restores the same files;
+//    changing the state name creates/uses a different dataset -> fresh
+//    session (old state stays under the old name). ──────────────────────
+// Kaggle dataset slugs: alphanumeric + "-" only (verified live — underscores rejected).
+function sanitizeStateName(s){
+  return String(s || "").toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+    .replace(/-+$/, "");
+}
+function defaultStateName(user){ return sanitizeStateName((user || "") + "-ocm-v1"); }
+function stateSlugFor(user){ return sanitizeStateName(getStateName()) || defaultStateName(user); }
 
-// ── Dataset bridge: OpenCode state survives between runs via a private
-//    Kaggle dataset ("opencode-state"). The notebook gets a restore cell that
-//    unzips the previous run's saved state into /kaggle/working before the
-//    bootstrap runs. Mount path verified: /kaggle/input/datasets/{user}/{slug}/
-const DS_SLUG  = "opencode-state";
-const DS_TITLE = "OpenCode State";
 const OUTPUT_DL = "https://www.kaggle.com/api/v1/kernels/output/download/";
 const LS_DS = "ocl_ds", LS_PENDING = "ocl_pending";
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
-function restoreCell(user){
-  // The state is stored as a raw zip named oc-state.bin (Kaggle extracts .zip
-  // files but stores .bin as-is — verified), so this cell unzips it back.
-  // It also waits briefly for the dataset mount to appear.
-  return (
-    'import os, time, zipfile\n' +
-    'SRC = "/kaggle/input/datasets/' + user + '/' + DS_SLUG + '"\n' +
-    'DST = "/kaggle/working"\n' +
-    'try:\n' +
-    '    src = None\n' +
-    '    for i in range(20):\n' +
-    '        if os.path.isdir(SRC):\n' +
-    '            cand = os.path.join(SRC, "oc-state.bin")\n' +
-    '            if os.path.isfile(cand):\n' +
-    '                src = cand\n' +
-    '                break\n' +
-    '            for f in sorted(os.listdir(SRC)):\n' +
-    '                if f.endswith(".bin"):\n' +
-    '                    src = os.path.join(SRC, f)\n' +
-    '                    break\n' +
-    '            if src:\n' +
-    '                break\n' +
-    '        time.sleep(1)\n' +
-    '    if src:\n' +
-    '        with zipfile.ZipFile(src) as z:\n' +
-    '            members = [m for m in z.namelist() if not m.endswith("/")]\n' +
-    '            z.extractall(DST)\n' +
-    '        print("RESTORED-PREVIOUS-STATE: %d files" % len(members))\n' +
-    '    elif os.path.isdir(SRC):\n' +
-    '        print("RESTORE: no saved state (fresh start)")\n' +
-    '    else:\n' +
-    '        print("RESTORE: dataset not mounted (fresh start)")\n' +
-    'except Exception as e:\n' +
-    '    print("RESTORE-ERROR:", repr(e))\n'
-  );
-}
 
 // Log noise to strip (debugger/frozen-module chatter, nbformat warnings).
 const NOISE = [
@@ -375,10 +1026,14 @@ const NOISE = [
   /^CONTROL-SETUP:/,
   /^CONTROL-TOKEN:/,
   /^OTUNNEL-URL:/,
+  /^OTUNNEL-RECONNECTING/,
   /^NEWLINK-URL:/,
   /^STOP-ACK/,
   /^CONTROL-READY/,
   /^CONTROL-STOPPED/,
+  /^SYNC-STARTED:/,
+  /^SYNC-SAVED:/,
+  /^KEEPALIVE-DONE/,
 ];
 function cleanLog(text){
   const lines = String(text).split("\n").filter(l => !NOISE.some(re => re.test(l)));
@@ -392,13 +1047,13 @@ const S = {
   user:"", slug:"", kernelId:null, kaggleUrl:"",
   status:"", running:false, watching:false, startedAt:0,
   link:"", logRaw:"", autoScroll:true,
-  ctrlUrl:"", ctrlToken:"", ctrlErrorShown:false,
+  ctrlUrl:"", ctrlToken:"", ctrlErrorShown:false, dsSlug:"",
   sseCtrl:null, sseRetries:0, statusTimer:null, listTimer:null,
 };
 const $ = id => document.getElementById(id);
 const E = {
-  apiKey:$("apiKey"), nbName:$("nbName"), saveBtn:$("saveBtn"), changeBtn:$("changeBtn"),
-  setupForm:$("setupForm"), setupDone:$("setupDone"), setupMsg:$("setupMsg"), doneName:$("doneName"),
+  apiKey:$("apiKey"), nbName:$("nbName"), stateName:$("stateName"), saveBtn:$("saveBtn"), changeBtn:$("changeBtn"),
+  setupForm:$("setupForm"), setupDone:$("setupDone"), setupMsg:$("setupMsg"), doneName:$("doneName"), doneState:$("doneState"),
   dot:$("dot"), statusText:$("statusText"), bar:$("bar"), barFill:$("barFill"),
   linkBox:$("linkBox"), linkUrl:$("linkUrl"), copyBtn:$("copyBtn"), openBtn:$("openBtn"),
   newLinkBtn:$("newLinkBtn"),
@@ -409,6 +1064,7 @@ const E = {
 
 function getToken(){ return (E.apiKey.value || localStorage.getItem(LS_TOKEN) || "").trim(); }
 function getName(){ return (E.nbName.value || localStorage.getItem(LS_NAME) || "").trim(); }
+function getStateName(){ return (E.stateName.value || localStorage.getItem(LS_STATE) || "").trim(); }
 function getLinks(){ try{ return JSON.parse(localStorage.getItem(LS_LINKS) || "{}"); }catch(_){ return {}; } }
 function saveLink(url, extra){
   const name = getName(); if(!name) return;
@@ -544,22 +1200,48 @@ function parseLogField(raw){
 // ═══════════════════════════════════════════════════════════════════════
 // Dataset bridge — save/restore OpenCode state between runs
 // ═══════════════════════════════════════════════════════════════════════
-function dsKey(user){ return LS_DS + ":" + user; }
+function dsKey(user){ return LS_DS + ":" + user + ":" + (S.dsSlug || ""); }
 function setPending(slug){ localStorage.setItem(LS_PENDING, slug); }
 function pendingFor(slug){ return localStorage.getItem(LS_PENDING) === slug; }
 function clearPending(){ localStorage.removeItem(LS_PENDING); }
 
+// Readiness gate: a dataset created moments ago is NOT yet mountable as a
+// kernel source (measured live: ListDatasetFiles is empty at t+0s, populated by
+// ~t+2s). Pushing before it is ready makes Kaggle snapshot "dataset missing" at
+// kernel creation, and it then NEVER mounts on any version (§184 quirk #3). So
+// poll until the placeholder is listable (or any file — an existing dataset is
+// ready). Proceed on timeout, or if the listing route is unavailable on this
+// edge (best effort — never block Start forever).
+async function waitForDatasetReady(user, placeholder, timeoutMs){
+  const t0 = Date.now();
+  while(Date.now() - t0 < timeoutMs){
+    let res;
+    try{
+      res = await apiTry(GW + "datasets.DatasetApiService/ListDatasetFiles",
+        { ownerSlug:user, datasetSlug:S.dsSlug, pageSize:500 }, 15000);
+    }catch(_){ res = null; }
+    if(res && res.ok){
+      const files = (res.data && res.data.datasetFiles) || [];
+      if(files.some(x => x && x.name === placeholder) || files.length > 0) return true;
+    } else if(res && (!res.isJson || res.status === 404)){
+      break;   // listing blocked/unavailable on this edge; proceed best-effort
+    }
+    await sleep(2000);
+  }
+  return false;
+}
+
 // Kaggle snapshots a kernel's dataset sources AT CREATION TIME: a kernel whose
 // first push had a missing dataset never mounts it on later versions (verified).
-// So the state dataset must exist BEFORE the first push. GetDataset is 403 for
-// API tokens, and CreateDataset reports collisions in the BODY (HTTP 200 +
-// status:"Error") — hence this dance. A placeholder file makes v1 valid even
-// before any state exists.
+// So the state dataset must exist AND be ready BEFORE the first push. GetDataset
+// is 403 for API tokens, and CreateDataset reports collisions in the BODY
+// (HTTP 200 + status:"Error") — hence this dance. A placeholder file makes v1
+// valid even before any state exists.
 async function ensureDataset(user){
   if(localStorage.getItem(dsKey(user))) return true;
   const token = await uploadBlobBytes("oc-state-placeholder.txt", "text/plain",
     new TextEncoder().encode("placeholder\n"));
-  const mkBody = { ownerSlug:user, slug:DS_SLUG, title:DS_TITLE, licenseName:"", isPrivate:true,
+  const mkBody = { ownerSlug:user, slug:S.dsSlug, title:S.dsSlug, licenseName:"", isPrivate:true,
     description:"OpenCode state snapshot (created by the launcher)", files:[{ token }] };
   try{
     const resp = await apiRoute([
@@ -574,6 +1256,7 @@ async function ensureDataset(user){
     if(!/already in use/i.test((e && e.message) || "")) throw e;
   }
   localStorage.setItem(dsKey(user), "1");
+  await waitForDatasetReady(user, "oc-state-placeholder.txt", 40000);
   return true;
 }
 
@@ -620,7 +1303,7 @@ async function uploadBlobBytes(name, ctype, buf){
 async function registerStateBlob(user, files){
   const existed = !!localStorage.getItem(dsKey(user));
   const verBody = { versionNotes:"state snapshot", deleteOldVersions:true, files };
-  const mkBody  = { ownerSlug:user, slug:DS_SLUG, title:DS_TITLE, licenseName:"", isPrivate:true,
+  const mkBody  = { ownerSlug:user, slug:S.dsSlug, title:S.dsSlug, licenseName:"", isPrivate:true,
                     description:"OpenCode state snapshot (created by the launcher)", files };
   const createRoutes = [
     { name:"gateway",  url: GW + "datasets.DatasetApiService/CreateDataset", body: mkBody },
@@ -628,8 +1311,8 @@ async function registerStateBlob(user, files){
   ];
   const versionRoutes = [
     { name:"gateway",  url: GW + "datasets.DatasetApiService/CreateDatasetVersion",
-      body: { ownerSlug:user, datasetSlug:DS_SLUG, body: verBody } },
-    { name:"www-rest", url: WWW + "/datasets/create/version/" + user + "/" + DS_SLUG, body: verBody },
+      body: { ownerSlug:user, datasetSlug:S.dsSlug, body: verBody } },
+    { name:"www-rest", url: WWW + "/datasets/create/version/" + user + "/" + S.dsSlug, body: verBody },
   ];
   const order = existed ? [versionRoutes, createRoutes] : [createRoutes, versionRoutes];
   let lastErr = null;
@@ -650,7 +1333,7 @@ async function registerStateBlob(user, files){
 async function markerDownloaded(user, markerName){
   try{
     const r = await fetch(WWW + "/datasets/download/" + encodeURIComponent(user) + "/" +
-        encodeURIComponent(DS_SLUG) + "/" + encodeURIComponent(markerName), {
+        encodeURIComponent(S.dsSlug) + "/" + encodeURIComponent(markerName), {
       headers:{ "Authorization":"Bearer " + getToken() }, credentials:"omit", redirect:"manual",
     });
     return r.type === "opaqueredirect" || r.ok;
@@ -665,7 +1348,7 @@ async function verifyStateSaved(user, markerName, bytes){
   for(let i = 0; i < 30; i++){
     try{
       const res = await apiTry(GW + "datasets.DatasetApiService/ListDatasetFiles",
-        { ownerSlug:user, datasetSlug:DS_SLUG, pageSize:500 }, 20000);
+        { ownerSlug:user, datasetSlug:S.dsSlug, pageSize:500 }, 20000);
       if(res.ok){
         const files = (res.data && res.data.datasetFiles) || [];
         if(files.some(x => x.name === markerName)) return true;
@@ -726,19 +1409,24 @@ function showSetupForm(focusName){
   E.setupForm.hidden = false; E.setupDone.hidden = true;
   E.apiKey.value = localStorage.getItem(LS_TOKEN) || "";
   E.nbName.value = localStorage.getItem(LS_NAME) || "";
+  E.stateName.value = localStorage.getItem(LS_STATE) || "";
   if(focusName) E.nbName.focus();
 }
 function showSetupDone(){
   E.setupForm.hidden = true; E.setupDone.hidden = false;
   E.doneName.textContent = getName();
+  E.doneState.textContent = getStateName() ? " · State: " + sanitizeStateName(getStateName()) : "";
 }
 function saveSetup(){
   const key = E.apiKey.value.trim(), name = E.nbName.value.trim();
+  const state = sanitizeStateName(E.stateName.value);
   if(!key){ E.setupMsg.textContent = "Please paste your Kaggle API key."; E.setupMsg.className = "msg err"; return; }
   if(!name){ E.setupMsg.textContent = "Please choose a notebook name."; E.setupMsg.className = "msg err"; return; }
   localStorage.setItem(LS_TOKEN, key);
   localStorage.setItem(LS_NAME, name);
+  if(state) localStorage.setItem(LS_STATE, state); else localStorage.removeItem(LS_STATE);
   E.apiKey.value = "";
+  E.stateName.value = "";
   E.setupMsg.textContent = "";
   showSetupDone();
   boot();
@@ -794,10 +1482,10 @@ function setStatus(dotClass, text){ E.dot.className = "dot" + (dotClass ? " " + 
 // ═══════════════════════════════════════════════════════════════════════
 // Session lifecycle
 // ═══════════════════════════════════════════════════════════════════════
-function buildNotebook(user){
-  const cell = (src, id) => ({ cell_type:"code", execution_count:null, id, metadata:{}, outputs:[], source:src });
+function buildNotebook(user, token, dsSlug){
   return {
-    cells:[ cell(restoreCell(user), "restore"), cell(CELL1, "bootstrap"), cell(CELL_CONTROL, "control") ],
+    cells:[ { cell_type:"code", execution_count:null, id:"opencode",
+              metadata:{}, outputs:[], source:buildCell(user, token, dsSlug) } ],
     metadata:{ kernelspec:{ display_name:"Python 3", language:"python", name:"python3" },
                language_info:{ name:"python", version:"3.10" } },
     nbformat:4, nbformat_minor:5,
@@ -812,6 +1500,7 @@ async function start(){
     setMsg("Checking your account…");
     const user = await resolveUser();
     S.user = user;
+    S.dsSlug = stateSlugFor(user);
 
     // Already running? Then just watch it — never start a second one.
     const known = await findSlug();
@@ -852,10 +1541,10 @@ async function start(){
     // would fail with 409 "title already in use"). New name → create by title.
     // The dataset is attached so the restore cell can find saved state.
     const base = {
-      text: JSON.stringify(buildNotebook(S.user)),
+      text: JSON.stringify(buildNotebook(S.user, getToken(), S.dsSlug)),
       language:"python", kernelType:"notebook",
       isPrivate:true, enableInternet:true,
-      datasetDataSources:[ S.user + "/" + DS_SLUG ],
+      datasetDataSources:[ S.user + "/" + S.dsSlug ],
       kernelExecutionType:"SAVE_AND_RUN_ALL",
     };
     setMsg(known ? "Starting your notebook…" : "Creating your notebook on Kaggle…");
@@ -1044,9 +1733,11 @@ function appendLog(text){
 //    NEWLINK-URL). They are hidden from the visible log (NOISE) but parsed
 //    from the raw stream, enabling "New link" and graceful stop.
 function detectMarkers(){
-  const mo = S.logRaw.match(/OTUNNEL-URL:\s*(\S+)/);
-  if(mo && mo[1] !== S.ctrlUrl){
-    S.ctrlUrl = mo[1];
+  // LAST match wins: the tunnel watchdog re-prints OTUNNEL-URL: on every reconnect.
+  const ots = [...S.logRaw.matchAll(/OTUNNEL-URL:\s*(\S+)/g)];
+  const oturl = ots.length ? ots[ots.length - 1][1] : "";
+  if(oturl && oturl !== S.ctrlUrl){
+    S.ctrlUrl = oturl;
     saveLink(null, { ctrlUrl:S.ctrlUrl });
     updateCtrlUi();
   }
@@ -1080,7 +1771,7 @@ async function requestNewLink(){
     const t = setTimeout(() => ctrl.abort(), 90000);
     let r, j = {};
     try{
-      r = await fetch(S.ctrlUrl.replace(/\/+$/, "") + "/newlink", {
+      r = await fetch(S.ctrlUrl.replace(/\/+$/, "") + "/newurl", {
         method:"POST",
         headers:{ "Content-Type":"application/json", "X-Control-Token": S.ctrlToken },
         credentials:"omit", signal: ctrl.signal,
@@ -1118,23 +1809,52 @@ function hideLink(){ E.linkBox.hidden = true; S.link = ""; }
 async function stopSession(slug){
   const target = slug || S.slug;
   if(!target) return;
-  if(target === S.slug && S.ctrlUrl && S.ctrlToken){
+  if(target === S.slug && S.ctrlToken){
     E.stopBtn.disabled = true;
     setMsg("Stopping…");
-    try{
-      const r = await fetch(S.ctrlUrl.replace(/\/+$/, "") + "/stop", {
-        method:"POST",
-        headers:{ "Content-Type":"application/json", "X-Control-Token": S.ctrlToken },
-        credentials:"omit",
-      });
-      const j = await r.json().catch(() => ({}));
-      if(!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
-      setMsg("Stopping… the session will finish and save its files shortly.");
-      return; // statusTick sees COMPLETE → archiveIfPending banks the state
-    }catch(e){
-      setMsg("Control server unreachable (" + (e.message || "error") + ") — trying Kaggle's stop instead.", "warn");
-      // fall through to the legacy cancel path below
+    // The opentunnel route can drop mid-run; the in-kernel watchdog reconnects and
+    // re-prints OTUNNEL-URL: (detectMarkers keeps the newest). Retry /stop against
+    // the latest URL for up to ~70s. Per-request timeout is generous because the
+    // final push_state upload can take 15-25s.
+    const deadline = Date.now() + 70000;
+    let lastErr = null;
+    while(Date.now() < deadline){
+      const url = S.ctrlUrl;
+      if(url){
+        try{
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 45000);
+          let r, j = {};
+          try{
+            r = await fetch(url.replace(/\/+$/, "") + "/stop", {
+              method:"POST",
+              headers:{ "Content-Type":"application/json", "X-Control-Token": S.ctrlToken },
+              credentials:"omit", signal: ctrl.signal,
+            });
+            j = await r.json().catch(() => ({}));
+          } finally { clearTimeout(t); }
+          if(!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
+          setMsg("Stopping… the session will finish and save its files shortly.");
+          return; // statusTick sees COMPLETE → archiveIfPending banks the state
+        }catch(e){ lastErr = e; }
+      }
+      // The stop may have actually succeeded server-side even if the connection dropped.
+      try{
+        const stt = await statusOf(target);
+        if(stt === "COMPLETE" || stt === "ERROR" || String(stt).startsWith("CANCEL")){
+          setMsg("Stopping… the session will finish and save its files shortly.");
+          return;
+        }
+      }catch(_){}
+      setMsg("Control server unreachable — waiting for the tunnel to reconnect and retrying…", "warn");
+      await sleep(4000);
     }
+    // Kaggle's API cannot cancel a run with an ordinary key (403), so the web UI is the reliable out.
+    setMsg("Could not stop via the control server" + (lastErr ? " (" + ((lastErr && lastErr.message) || "error") + ")" : "") +
+      ". Kaggle's API can't cancel runs with your key — stop it from the notebook page on kaggle.com.", "err");
+    if(S.kaggleUrl) window.open(S.kaggleUrl, "_blank", "noopener");
+    E.stopBtn.disabled = false;
+    return;
   }
   setMsg("Stopping…");
   try{
@@ -1240,6 +1960,8 @@ async function boot(){
   try{
     const user = await resolveUser();
     S.user = user;
+    S.dsSlug = stateSlugFor(user);
+    E.doneState.textContent = " · State: " + S.dsSlug;
     const slug = await findSlug();
     if(!slug){ setMsg("Notebook not created yet. Press Start session.", "warn"); return; }
     S.slug = slug;
