@@ -177,6 +177,10 @@ SYNC_INTERVAL = 600
 
 WORK = "/kaggle/working"
 DS_MOUNT = "/kaggle/input/datasets/" + KG_USER + "/" + DS_SLUG
+DS_MOUNTS = [
+    "/kaggle/input/datasets/" + KG_USER + "/" + DS_SLUG,
+    "/kaggle/input/" + DS_SLUG,
+]
 PORT = 8765
 KEEPALIVE_PID_FILE = "/tmp/oc-keepalive.pid"
 PAIR_PID_FILE = "/tmp/oc-pair-pids.json"
@@ -518,28 +522,60 @@ _SYNC_LOCK = threading.Lock()
 _SYNC_LAST = {"hash": "", "ok": False, "at": 0, "files": 0, "bytes": 0, "err": ""}
 
 
+def _find_mounted_state():
+    for d in DS_MOUNTS:
+        if os.path.isdir(d):
+            cand = os.path.join(d, "oc-state.bin")
+            if os.path.isfile(cand):
+                return cand
+            for f in sorted(os.listdir(d)):
+                if f.endswith(".bin"):
+                    return os.path.join(d, f)
+    if os.path.isdir("/kaggle/input"):
+        for root, _, files in os.walk("/kaggle/input"):
+            if "oc-state.bin" in files:
+                return os.path.join(root, "oc-state.bin")
+    return None
+
+
+def _download_state_api():
+    url = (
+        "https://www.kaggle.com/api/v1/datasets/download/"
+        + KG_USER + "/" + DS_SLUG + "/oc-state.bin"
+    )
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + KG_TOKEN})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return resp.read()
+
+
 def restore_state():
     src = None
-    for i in range(20):
-        if os.path.isdir(DS_MOUNT):
-            cand = os.path.join(DS_MOUNT, "oc-state.bin")
-            if os.path.isfile(cand):
-                src = cand
-                break
-            for f in sorted(os.listdir(DS_MOUNT)):
-                if f.endswith(".bin"):
-                    src = os.path.join(DS_MOUNT, f)
-                    break
-            if src:
-                break
+    for _ in range(15):
+        src = _find_mounted_state()
+        if src:
+            break
         time.sleep(1)
     if src:
         with zipfile.ZipFile(src) as z:
             members = [m for m in z.namelist() if not m.endswith("/")]
             z.extractall(WORK)
-        print("RESTORED-PREVIOUS-STATE: %d files" % len(members), flush=True)
+        print("RESTORED-PREVIOUS-STATE: %d files (from %s)" % (len(members), src), flush=True)
         return True
-    if os.path.isdir(DS_MOUNT):
+    try:
+        raw = _download_state_api()
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            members = [m for m in z.namelist() if not m.endswith("/")]
+            z.extractall(WORK)
+        print("RESTORED-PREVIOUS-STATE: %d files (via API)" % len(members), flush=True)
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            print("RESTORE: no saved state yet (fresh start)", flush=True)
+        else:
+            print("RESTORE-API-ERROR: HTTP %s" % e.code, flush=True)
+    except Exception as e:
+        print("RESTORE-API-ERROR: %r" % (e,), flush=True)
+    if any(os.path.isdir(d) for d in DS_MOUNTS):
         print("RESTORE: no saved state (fresh start)", flush=True)
     else:
         print("RESTORE: dataset not mounted (fresh start)", flush=True)
@@ -1834,8 +1870,11 @@ async function stopSession(slug){
             j = await r.json().catch(() => ({}));
           } finally { clearTimeout(t); }
           if(!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
-          setMsg("Stopping… the session will finish and save its files shortly.");
-          return; // statusTick sees COMPLETE → archiveIfPending banks the state
+          if(j.saved) clearPending();
+          setMsg(j.saved
+            ? "Stopping… state already saved by the session."
+            : "Stopping… the session will finish and save its files shortly.");
+          return; // statusTick sees COMPLETE → archiveIfPending runs only if /stop didn't save
         }catch(e){ lastErr = e; }
       }
       // The stop may have actually succeeded server-side even if the connection dropped.
