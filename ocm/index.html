@@ -1127,6 +1127,14 @@ async function scan(){
 
 // Machine is running but we have no link yet: read logs, else check the
 // opencode service, else set it up, then generate a fresh link.
+// Check if OpenCode is already installed (skip upgrade on reload/reconnect).
+async function ocEnvReady(){
+  try{
+    const r = await exec("command -v opencode >/dev/null 2>&1 && echo YES || echo NO", 15);
+    return (r.stdout || "").trim() === "YES";
+  }catch(_){ return false; }
+}
+
 async function autoConnect(){
   S.mode = "starting"; S.msgText = "connecting…"; S.startedAt = Date.now(); renderView();
   try{
@@ -1136,9 +1144,16 @@ async function autoConnect(){
       // 2. is opencode already serving? if so just pair.
       const running = await opencodeRunning();
       if(!running){
-        // 3. not running -> upgrade + restart service
-        S.msgText = "setting up opencode…"; renderView();
-        await setupOpenCode();
+        if(await ocEnvReady()){
+          // OpenCode is installed but not serving — just restart the service (skip upgrade)
+          appendLog("opencode installed — restarting service (skipping upgrade)\n");
+          S.msgText = "restarting opencode…"; renderView();
+          await exec("opencode service restart >/dev/null 2>&1; sleep 1; echo restarted", 90);
+        } else {
+          // 3. not installed -> full upgrade + restart
+          S.msgText = "setting up opencode…"; renderView();
+          await setupOpenCode();
+        }
       }
       // 4. generate a fresh pairing link
       S.msgText = "generating pairing link…"; renderView();
@@ -1367,7 +1382,7 @@ function startingRing(subPhase){
   const seg = 360 / n;                     // exactly equal parts, no gaps
   const parts = [];
   for(let i = 0; i < n; i++){
-    const start = i * seg;            // start at 12 o'clock
+    const start = i * seg - 90;            // start at 12 o'clock
     const end = start + seg;
     let color;
     if(subPhase > i + 1)      color = TEAL;
