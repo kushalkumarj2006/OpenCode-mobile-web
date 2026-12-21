@@ -1551,6 +1551,7 @@ function showLink(url){
   if(!S.readyAt) S.readyAt = Date.now();
   syncRunStartedAt();          // prefer the server's runStartedAt for uptime
   S.mode = "ready";
+  _autoConnectDone = true;     // suppress autoConnect from scan loop once we have a link
   renderView();
 }
 function hideLink(){ S.link = ""; S.readyAt = 0; S.runStartedAt = 0; renderActions(true); }
