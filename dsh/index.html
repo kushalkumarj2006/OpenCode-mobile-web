@@ -1421,21 +1421,17 @@ done
     }
 
     // Sub-phase 5: write start-dsh.sh and run dsh web detached with --trusted-host.
+    // ALWAYS kills any existing dsh first (prevents EADDRINUSE), then starts fresh
+    // with the current tunnel host. Waits for the port to free up.
     async function startDsh() {
-      // If dsh is already running, just read its existing link — don't kill/restart.
-      if (await dshRunning()) {
-        appendLog("dsh already running — reading existing link\n");
-        let link = await readLink();
-        if (link) { showLink(link); return; }
-        // dsh running but no link in log yet — wait a bit
-        const dl = Date.now() + 30000;
-        while (Date.now() < dl) {
-          link = await readLink();
-          if (link) { showLink(link); return; }
-          await sleep(2500);
-        }
-        appendLog("dsh running but no link after 30s\n");
-        return;
+      // Kill any existing dsh process and wait for port to free
+      appendLog("stopping any existing dsh…\n");
+      await exec("pkill -f 'dsh web' 2>/dev/null; true", 10).catch(() => {});
+      // Wait for port 3080 to be free (up to 10s)
+      for (let i = 0; i < 20; i++) {
+        const check = await exec("(ss -ltn 2>/dev/null||netstat -ltn 2>/dev/null)|grep -c ':" + DSH_PORT + " ' || echo 0", 5);
+        if ((check.stdout || "0").trim() === "0") break;
+        await sleep(500);
       }
 
       if (!S.publicHost) {
@@ -1455,9 +1451,9 @@ done
         "PUB=\"https://$HOST\"\n" +
         "exec dsh web --port " + DSH_PORT + " --no-open --trusted-host \"$HOST\" --public-url \"$PUB\"\n";
       await exec("cat > " + DSH_SCRIPT + " <<'DSHSEOF'\n" + script + "DSHSEOF\nchmod +x " + DSH_SCRIPT, 20);
-      // start detached (dsh is NOT running — we checked above)
+      // clear old log and start fresh
       await exec("rm -f " + DSH_LOG + "; setsid " + DSH_SCRIPT + " > " + DSH_LOG + " 2>&1 < /dev/null & echo started", 20);
-      appendLog("dsh web starting on :" + DSH_PORT + "\n");
+      appendLog("dsh web starting on :" + DSH_PORT + " (host: " + host + ")\n");
     }
 
     // Sub-phase 6: read the token URL from dsh-web.log.
