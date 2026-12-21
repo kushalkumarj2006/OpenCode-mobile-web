@@ -1087,8 +1087,6 @@ async function scan(){
     const changed = !S.machine || S.machine.id !== m.id || S.machine.state !== m.state;
     S.machine = m;
     if(m.state === "running") syncRunStartedAt();   // keep server uptime current
-    // Reset autoConnect guard when machine state changes (e.g. stop→start cycle)
-    if(changed && m.state === "running"){ _autoConnectDone = false; }
 
     // While "stopping" (the in-machine stop.sh is saving a snapshot then
     // suspending), watch for the machine to actually suspend and flip to idle.
@@ -1105,8 +1103,7 @@ async function scan(){
 
     if(m.state === "running"){
       // Machine is up (maybe started on another device). Surface a fresh link.
-      if(S.mode !== "ready" && !_autoConnectBusy && !_autoConnectDone){
-        // Auto-generate: check logs/opencode, then pair if needed.
+      if(S.mode !== "ready"){
         await autoConnect();
       }
     } else {
@@ -1140,72 +1137,33 @@ async function ocEnvReady(){
   }catch(_){ return false; }
 }
 
-// Guard: prevent autoConnect from running more than once concurrently
-// or being re-triggered by the scan loop while a previous attempt is in flight.
+// Guard: prevent autoConnect from running concurrently.
 let _autoConnectBusy = false;
-let _autoConnectDone = false;  // reset when machine state changes
 
+// autoConnect: READ-ONLY. Only tries to find an existing link.
+// It NEVER starts opencode, installs anything, or generates pair links.
+// That's the manual Start button's job. autoConnect just surfaces
+// a link if opencode is already paired and has written one.
 async function autoConnect(){
-  if(_autoConnectBusy){ appendLog("autoConnect already running — skip\n"); return; }
+  if(_autoConnectBusy) return;
   _autoConnectBusy = true;
   S.mode = "starting"; S.msgText = "connecting…"; S.startedAt = Date.now(); renderView();
   try{
-    // 1. Try reading the link first (opencode may already be paired from a previous Start)
+    // 1. Try reading the link immediately
     let link = await readLink();
-    if(link){ showLink(link); _autoConnectDone = true; return; }
+    if(link){ showLink(link); return; }
 
-    // 2. Wait a bit — the log might not be written yet
-    appendLog("no link yet — waiting…\n");
-    for(let i = 0; i < 6; i++){
+    // 2. Wait up to 30s — opencode pair might still be writing the log
+    for(let i = 0; i < 12; i++){
       await sleep(2500);
       link = await readLink();
-      if(link){ showLink(link); _autoConnectDone = true; return; }
+      if(link){ showLink(link); return; }
     }
 
-    // 3. Is opencode already serving? If so, just generate a fresh pair link.
-    const running = await opencodeRunning();
-    if(running){
-      appendLog("opencode is running — generating pairing link…\n");
-      S.msgText = "generating pairing link…"; renderView();
-      await launchPair();
-      const dl = Date.now() + 70000;
-      while(Date.now() < dl){
-        link = await readLink();
-        if(link) break;
-        await sleep(2500);
-      }
-    } else if(await ocEnvReady()){
-      // 4. OpenCode installed but not serving — restart the service (skip upgrade)
-      appendLog("opencode installed — restarting service (skipping upgrade)\n");
-      S.msgText = "restarting opencode…"; renderView();
-      await exec("opencode service restart >/dev/null 2>&1; sleep 1; echo restarted", 90);
-      S.msgText = "generating pairing link…"; renderView();
-      await launchPair();
-      const dl = Date.now() + 70000;
-      while(Date.now() < dl){
-        link = await readLink();
-        if(link) break;
-        await sleep(2500);
-      }
-    } else {
-      // 5. Not installed -> full upgrade + restart + pair
-      S.msgText = "setting up opencode…"; renderView();
-      await setupOpenCode();
-      S.msgText = "generating pairing link…"; renderView();
-      await launchPair();
-      const deadline = Date.now() + 70000;
-      while(Date.now() < deadline){
-        link = await readLink();
-        if(link) break;
-        await sleep(2500);
-      }
-    }
-
-    if(link){ showLink(link); _autoConnectDone = true; }
-    else { S.mode = "idle"; S.msgText = "machine running — press start"; renderView(); }
+    // 3. No link found. Just show idle — user should press Start.
+    S.mode = "idle"; S.msgText = "machine running — press start"; renderView();
   }catch(e){
-    S.mode = "error"; renderView();
-    setMsg((e && e.message) || "could not connect", "err");
+    S.mode = "idle"; S.msgText = "machine running — press start"; renderView();
   }finally{
     _autoConnectBusy = false;
   }
@@ -1554,7 +1512,6 @@ function showLink(url){
   if(!S.readyAt) S.readyAt = Date.now();
   syncRunStartedAt();          // prefer the server's runStartedAt for uptime
   S.mode = "ready";
-  _autoConnectDone = true;     // suppress autoConnect from scan loop once we have a link
   renderView();
 }
 function hideLink(){ S.link = ""; S.readyAt = 0; S.runStartedAt = 0; renderActions(true); }
