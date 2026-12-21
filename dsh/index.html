@@ -1110,7 +1110,7 @@ if [ "\$MSTATE" != "running" ]; then echo "[savesnap] ERROR: machine is '\$MSTAT
 COUNT=\$(api GET "/v1/snapshots" | jq '.snapshots | length')
 echo "[savesnap] existing snapshots: \$COUNT"
 if [ "\$COUNT" -ge "\$MAX_SNAPSHOTS" ]; then
-  OLDEST=\$(api GET "/v1/snapshots" | jq -r 'min_by(.createdAt) | .id')
+  OLDEST=\$(api GET "/v1/snapshots" | jq -r '.snapshots | min_by(.createdAt) | .id')
   ONAME=\$(api GET "/v1/snapshots" | jq -r --arg id "\$OLDEST" '.snapshots[]? | select(.id==\$id) | .name')
   echo "[savesnap] at limit — deleting oldest: \$ONAME (\$OLDEST)"
   curl -s -X DELETE "\${hdr[@]}" -H "Idempotency-Key: \$(uuidgen_cmd)" -H "X-Confirm-Delete: \$OLDEST" "\$API/v1/snapshots/\$OLDEST" -o /dev/null
