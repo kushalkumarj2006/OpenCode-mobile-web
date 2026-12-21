@@ -1367,7 +1367,7 @@ function startingRing(subPhase){
   const seg = 360 / n;                     // exactly equal parts, no gaps
   const parts = [];
   for(let i = 0; i < n; i++){
-    const start = i * seg - 90;            // start at 12 o'clock
+    const start = i * seg;            // start at 12 o'clock
     const end = start + seg;
     let color;
     if(subPhase > i + 1)      color = TEAL;
