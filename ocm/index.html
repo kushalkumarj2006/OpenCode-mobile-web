@@ -1,0 +1,1631 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#F1EFE9">
+<title>OCMobile — remote OpenCode</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+@property --p { syntax:"<number>"; inherits:false; initial-value:0; }
+
+:root{
+  --paper:      #F1EFE9;
+  --paper-2:    #E8E5DC;
+  --card:       #FBFAF7;
+  --ink:        #16181A;
+  --ink-2:      #5E615F;
+  --ink-3:      #9B9D97;
+  --line:       rgba(22,24,26,.11);
+  --line-2:     rgba(22,24,26,.055);
+  --teal:       #12604F;
+  --teal-lite:  #1C7A64;
+  --amber:      #C08333;
+  --clay:       #A8452F;
+}
+
+*{ box-sizing:border-box; }
+html,body{ height:100%; }
+body{
+  margin:0;
+  background:var(--paper);
+  color:var(--ink);
+  font-family:'Inter',system-ui,-apple-system,sans-serif;
+  font-size:15px;
+  line-height:1.45;
+  -webkit-font-smoothing:antialiased;
+  overflow-x:hidden;
+  -webkit-tap-highlight-color:transparent;
+}
+
+.grain{
+  position:fixed; inset:0; z-index:999; pointer-events:none; opacity:.13;
+  mix-blend-mode:multiply;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+.app{
+  max-width:430px;
+  margin:0 auto;
+  min-height:100dvh;
+  padding:0 22px 24px;
+  display:flex;
+  flex-direction:column;
+  position:relative;
+}
+
+.topbar{
+  display:flex; align-items:center; justify-content:space-between;
+  padding:18px 0 6px;
+  flex-shrink:0;
+}
+.brand{
+  display:flex; align-items:center; gap:9px;
+  font-family:'Instrument Serif',serif;
+  font-size:22px; letter-spacing:.005em; line-height:1;
+}
+.brand svg{ color:var(--teal); }
+
+.icon-btn{
+  width:36px; height:36px; border-radius:50%;
+  border:1px solid var(--line); background:transparent;
+  display:grid; place-items:center; color:var(--ink-2);
+  cursor:pointer; transition:background .2s, border-color .2s, transform .12s;
+}
+.icon-btn:active{ transform:scale(.92); background:rgba(22,24,26,.04); }
+
+.stage{
+  flex:1;
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  padding:6px 0 10px;
+  transition:opacity .45s ease;
+}
+
+.ctx{
+  display:flex; align-items:center; gap:8px;
+  font-family:'JetBrains Mono',monospace;
+  font-size:10px; letter-spacing:.15em; text-transform:uppercase;
+  color:var(--ink-3);
+  margin-bottom:34px;
+  max-width:100%;
+  text-align:center;
+}
+.ctx span:last-child{
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.pip{
+  width:5px; height:5px; border-radius:50%; background:var(--ink-3); flex-shrink:0;
+  transition:background .35s, box-shadow .35s;
+}
+body[data-state="ready"]    .pip{ background:var(--teal); box-shadow:0 0 0 3px rgba(18,96,79,.13); }
+body[data-state="starting"] .pip{ background:var(--teal); }
+body[data-state="queued"]   .pip{ background:var(--amber); box-shadow:0 0 0 3px rgba(192,131,51,.13); }
+body[data-state="error"]    .pip{ background:var(--clay); }
+body[data-state="stopping"] .pip{ background:var(--ink-2); }
+
+.orbwrap{
+  position:relative;
+  display:grid; place-items:center;
+  margin-bottom:26px;
+}
+.glow{
+  position:absolute;
+  width:236px; height:236px; border-radius:50%;
+  background:radial-gradient(circle, var(--glowc) 0%, transparent 68%);
+  filter:blur(16px);
+  transition:background .7s ease;
+  pointer-events:none;
+}
+.orbwrap[data-s="idle"]    { --ringc:#C9C6BC; --ringb:rgba(22,24,26,.07);  --glowc:rgba(22,24,26,.05); }
+.orbwrap[data-s="queued"]  { --ringc:#C08333; --ringb:rgba(192,131,51,.14); --glowc:rgba(192,131,51,.18); }
+.orbwrap[data-s="starting"]{ --ringc:#12604F; --ringb:rgba(18,96,79,.12);  --glowc:rgba(18,96,79,.16); }
+.orbwrap[data-s="ready"]   { --ringc:#12604F; --ringb:rgba(18,96,79,.14);  --glowc:rgba(18,96,79,.22); }
+.orbwrap[data-s="stopping"]{ --ringc:#8A8C86; --ringb:rgba(22,24,26,.07);  --glowc:rgba(22,24,26,.06); }
+.orbwrap[data-s="error"]   { --ringc:#A8452F; --ringb:rgba(168,69,47,.14); --glowc:rgba(168,69,47,.18); }
+
+.orbwrap[data-s="ready"] .glow{ animation:breathe 3.4s ease-in-out infinite; }
+@keyframes breathe{
+  0%,100%{ opacity:.85; transform:scale(1); }
+  50%    { opacity:1;   transform:scale(1.09); }
+}
+
+.orb{
+  position:relative;
+  width:178px; height:178px; border-radius:50%;
+  display:grid; place-items:center;
+}
+.track, .ring{
+  position:absolute; inset:0; border-radius:50%;
+  -webkit-mask:radial-gradient(circle closest-side, transparent 94%, #000 95%);
+          mask:radial-gradient(circle closest-side, transparent 94%, #000 95%);
+}
+.track{ background:var(--ringb); transition:background .6s ease; }
+.ring{
+  background:conic-gradient(from -90deg,
+    var(--ringc) 0deg calc(var(--p,0) * 360deg),
+    transparent  calc(var(--p,0) * 360deg) 360deg);
+  transition:--p 600ms cubic-bezier(.4,0,.2,1);
+}
+.orbwrap[data-s="queued"] .ring,
+.orbwrap[data-s="stopping"] .ring{
+  background:conic-gradient(from 0deg, transparent 0deg, var(--ringc) 110deg, transparent 250deg);
+  animation:spin 1.9s linear infinite;
+}
+@keyframes spin{ to{ transform:rotate(360deg); } }
+
+.core{
+  width:142px; height:142px; border-radius:50%;
+  background:radial-gradient(130% 130% at 32% 22%, #FFFFFF 0%, var(--card) 55%, #F0EEE7 100%);
+  box-shadow:
+    inset 0 -10px 24px rgba(22,24,26,.055),
+    inset 0 1px 0 #fff,
+    0 18px 34px -22px rgba(22,24,26,.55);
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  gap:3px;
+}
+.orb-num{
+  font-family:'JetBrains Mono',monospace;
+  font-size:25px; font-weight:500; letter-spacing:-.03em;
+  font-variant-numeric:tabular-nums;
+  color:var(--ink);
+}
+.orb-lbl{
+  font-family:'JetBrains Mono',monospace;
+  font-size:8.5px; letter-spacing:.2em; text-transform:uppercase;
+  color:var(--ink-3);
+}
+
+.state{
+  font-family:'Instrument Serif',serif;
+  font-size:46px; font-weight:400; line-height:1.02;
+  letter-spacing:-.012em;
+  margin:0; text-align:center;
+  transition:opacity .18s ease, transform .18s ease;
+}
+.sub{
+  font-family:'JetBrains Mono',monospace;
+  font-size:11px; letter-spacing:.015em;
+  color:var(--ink-3);
+  text-align:center;
+  margin:11px 0 0;
+  min-height:15px;
+  max-width:340px;
+  word-break:break-word;
+  transition:opacity .18s ease;
+}
+.sub.err{ color:var(--clay); }
+.sub.ok{ color:var(--teal); }
+
+.actions{
+  width:100%;
+  margin-top:28px;
+  display:flex; flex-direction:column; gap:10px;
+}
+.url{
+  font-family:'JetBrains Mono',monospace;
+  font-size:11.5px; letter-spacing:.01em;
+  color:var(--ink-2);
+  text-align:center;
+  padding-bottom:4px;
+  word-break:break-all;
+}
+
+.btn{
+  width:100%;
+  border-radius:100px;
+  padding:16px 20px;
+  font-family:inherit; font-size:15px; font-weight:500;
+  letter-spacing:-.005em;
+  border:1px solid transparent;
+  cursor:pointer;
+  text-decoration:none;
+  display:flex; align-items:center; justify-content:center; gap:8px;
+  transition:transform .12s ease, background .2s ease, opacity .2s, box-shadow .2s;
+}
+.btn:active{ transform:scale(.984); }
+.btn[disabled]{ opacity:.55; pointer-events:none; }
+.btn-primary{
+  background:var(--teal); color:#F5F4EF;
+  box-shadow:0 12px 26px -16px rgba(18,96,79,.95);
+}
+.btn-primary:active{ background:var(--teal-lite); }
+.btn-ghost{
+  background:transparent; border-color:var(--line); color:var(--ink);
+}
+.btn .arr{ font-size:13px; opacity:.75; }
+
+.chips{ display:flex; gap:8px; }
+.chip{
+  flex:1;
+  border-radius:100px;
+  border:1px solid var(--line);
+  background:rgba(255,255,255,.45);
+  padding:12px 8px;
+  font-family:inherit; font-size:13px; color:var(--ink-2);
+  cursor:pointer;
+  transition:background .2s, transform .12s, border-color .2s;
+}
+.chip:active{ transform:scale(.97); background:rgba(255,255,255,.85); }
+.chip[disabled]{ opacity:.5; pointer-events:none; }
+
+/* 3-second hold-to-stop */
+.hold{
+  position:relative; overflow:hidden;
+  width:100%;
+  background:transparent;
+  border:1px solid var(--line);
+  border-radius:100px;
+  padding:13px;
+  font-family:inherit; font-size:13px; color:var(--ink-2);
+  cursor:pointer;
+  transition:border-color .25s, color .25s;
+  touch-action:none;
+  user-select:none;
+  -webkit-user-select:none;
+}
+.hold .fill{
+  position:absolute; inset:0;
+  background:var(--clay);
+  opacity:.18;
+  transform:scaleX(0);
+  transform-origin:left center;
+  pointer-events:none;
+}
+.hold .lbl{ position:relative; z-index:1; letter-spacing:.01em; }
+.hold.holding{ border-color:rgba(168,69,47,.48); color:var(--clay); }
+
+.dock{
+  display:flex; gap:4px;
+  padding-top:10px;
+  margin-top:auto;
+  border-top:1px solid var(--line-2);
+  transition:opacity .45s ease;
+}
+.dock button{
+  flex:1;
+  background:transparent; border:0;
+  padding:10px 4px;
+  display:flex; flex-direction:column; align-items:center; gap:6px;
+  font-family:'JetBrains Mono',monospace;
+  font-size:9.5px; letter-spacing:.13em; text-transform:uppercase;
+  color:var(--ink-3);
+  cursor:pointer;
+  border-radius:14px;
+  transition:color .2s, background .2s;
+  position:relative;
+}
+.dock button:active{ background:rgba(22,24,26,.04); }
+.dock svg{ opacity:.85; }
+.badge{
+  position:absolute; top:4px; right:calc(50% - 22px);
+  min-width:15px; height:15px; padding:0 4px;
+  border-radius:100px;
+  background:var(--teal); color:#F5F4EF;
+  font-size:8.5px; letter-spacing:0;
+  display:grid; place-items:center;
+}
+
+.scrim{
+  position:fixed; inset:0; z-index:200;
+  background:rgba(22,24,26,.34);
+  -webkit-backdrop-filter:blur(3px); backdrop-filter:blur(3px);
+  opacity:0; pointer-events:none;
+  transition:opacity .32s ease;
+}
+.scrim.on{ opacity:1; pointer-events:auto; }
+
+.sheet{
+  position:fixed; bottom:0; left:50%; z-index:300;
+  width:min(430px,100%);
+  max-height:88dvh;
+  background:var(--paper);
+  border-radius:26px 26px 0 0;
+  padding:10px 22px calc(22px + env(safe-area-inset-bottom));
+  display:flex; flex-direction:column;
+  transform:translate(-50%,101%);
+  transition:transform .42s cubic-bezier(.22,.9,.28,1);
+  box-shadow:0 -22px 54px -34px rgba(22,24,26,.65);
+}
+.sheet.on{ transform:translate(-50%,0); }
+.sheet.first{
+  height:100dvh; max-height:none; border-radius:0;
+  padding-top:10px;
+}
+
+.handle{
+  width:38px; height:4px; border-radius:2px;
+  background:var(--line);
+  margin:0 auto 16px; flex-shrink:0;
+}
+.sheet-head{
+  display:flex; align-items:center; justify-content:space-between;
+  margin-bottom:20px; flex-shrink:0;
+}
+.sheet-title{
+  font-family:'Instrument Serif',serif;
+  font-size:24px; font-weight:400; margin:0; letter-spacing:-.005em;
+}
+.x{
+  width:30px; height:30px; border-radius:50%;
+  border:1px solid var(--line); background:transparent;
+  color:var(--ink-2); cursor:pointer; font-size:12px;
+  display:grid; place-items:center;
+  transition:background .2s;
+}
+.x:active{ background:rgba(22,24,26,.05); }
+body.first .x{ display:none; }
+
+.field{ margin-bottom:24px; }
+.field label{
+  display:flex; align-items:center; gap:8px;
+  font-family:'JetBrains Mono',monospace;
+  font-size:9.5px; letter-spacing:.16em; text-transform:uppercase;
+  color:var(--ink-3);
+  margin-bottom:6px;
+}
+.opt{
+  font-size:8.5px; letter-spacing:.12em;
+  padding:2px 7px; border-radius:100px;
+  border:1px solid var(--line);
+  color:var(--ink-3);
+}
+.row{
+  display:flex; align-items:center;
+  border-bottom:1px solid var(--line);
+  transition:border-color .25s;
+}
+.row:focus-within{ border-color:var(--teal); }
+.field.err .row{ border-color:var(--clay); }
+.row input{
+  flex:1; min-width:0;
+  border:0; background:transparent;
+  font-family:inherit; font-size:16px; color:var(--ink);
+  padding:11px 0; outline:none;
+}
+.row input::placeholder{ color:var(--ink-3); opacity:.62; }
+.eye{
+  background:transparent; border:0; cursor:pointer;
+  font-family:'JetBrains Mono',monospace;
+  font-size:9.5px; letter-spacing:.12em; text-transform:uppercase;
+  color:var(--ink-3); padding:8px 0 8px 12px;
+}
+.field-msg{
+  font-family:'JetBrains Mono',monospace;
+  font-size:9.5px; letter-spacing:.08em; text-transform:uppercase;
+  color:var(--clay); margin-top:7px; height:0; overflow:hidden;
+  transition:height .2s;
+}
+.field.err .field-msg{ height:14px; }
+
+.shake{ animation:shake .32s ease; }
+@keyframes shake{
+  0%,100%{ transform:translateX(0); }
+  25%{ transform:translateX(-5px); }
+  75%{ transform:translateX(5px); }
+}
+
+.logbar{
+  display:flex; align-items:center; gap:8px;
+  margin-bottom:12px; flex-shrink:0; flex-wrap:wrap;
+}
+.logbtn{
+  font-family:'JetBrains Mono',monospace;
+  font-size:9.5px; letter-spacing:.12em; text-transform:uppercase;
+  padding:7px 12px; border-radius:100px;
+  border:1px solid var(--line); background:transparent;
+  color:var(--ink-2); cursor:pointer;
+  transition:background .2s, color .2s, border-color .2s;
+}
+.logbtn.on{ background:var(--ink); color:var(--paper); border-color:var(--ink); }
+
+.logbox{
+  flex:1; min-height:200px; max-height:48dvh;
+  overflow-y:auto;
+  background:var(--paper-2);
+  border-radius:16px;
+  padding:14px;
+  font-family:'JetBrains Mono',monospace;
+  font-size:11px; line-height:1.75;
+  color:var(--ink-2);
+  white-space:pre-wrap;
+  word-break:break-word;
+  scrollbar-width:thin;
+  transition:max-height .25s ease;
+}
+.logbox.expanded{ max-height:70dvh; min-height:360px; }
+.logbox::-webkit-scrollbar{ width:5px; }
+.logbox::-webkit-scrollbar-thumb{ background:rgba(22,24,26,.14); border-radius:3px; }
+
+.srow{
+  display:flex; align-items:center; gap:12px;
+  padding:15px 0;
+  border-bottom:1px solid var(--line-2);
+}
+.srow:last-child{ border-bottom:0; }
+.sdot{
+  width:7px; height:7px; border-radius:50%;
+  background:var(--teal);
+  box-shadow:0 0 0 3px rgba(18,96,79,.13);
+  flex-shrink:0;
+}
+.sinfo{ flex:1; min-width:0; }
+.sname{
+  font-size:14px; font-weight:500; color:var(--ink);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.sage{
+  font-family:'JetBrains Mono',monospace;
+  font-size:9.5px; letter-spacing:.06em; color:var(--ink-3);
+  margin-top:3px;
+}
+.sstop{
+  background:transparent; border:1px solid var(--line);
+  border-radius:100px; padding:8px 15px;
+  font-family:inherit; font-size:12px; color:var(--ink-2);
+  cursor:pointer; flex-shrink:0;
+  transition:border-color .2s, color .2s, background .2s;
+}
+.sstop.danger{
+  border-color:rgba(168,69,47,.45); color:var(--clay);
+  background:rgba(168,69,47,.06);
+}
+.empty{
+  font-family:'JetBrains Mono',monospace;
+  font-size:11px; letter-spacing:.05em;
+  color:var(--ink-3);
+  padding:26px 0; text-align:center;
+}
+
+.toast{
+  position:fixed; left:50%; bottom:84px; z-index:500;
+  transform:translate(-50%,14px);
+  background:var(--ink); color:var(--paper);
+  font-family:'JetBrains Mono',monospace;
+  font-size:10.5px; letter-spacing:.08em; text-transform:uppercase;
+  padding:11px 18px; border-radius:100px;
+  opacity:0; pointer-events:none;
+  transition:opacity .28s, transform .28s;
+  white-space:nowrap;
+}
+.toast.on{ opacity:1; transform:translate(-50%,0); }
+
+body.first .stage, body.first .dock{ opacity:0; pointer-events:none; }
+
+@media (prefers-reduced-motion:reduce){
+  *{ animation-duration:.001ms !important; transition-duration:.001ms !important; }
+}
+</style>
+</head>
+<body data-state="idle">
+<div class="grain"></div>
+
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M8 1.4 L14.6 8 L8 14.6 L1.4 8 Z" fill="currentColor"/>
+        <path d="M8 4.2 L11.8 8 L8 11.8 L4.2 8 Z" fill="#F1EFE9"/>
+      </svg>
+      OCMobile
+    </div>
+    <button class="icon-btn" id="gear" aria-label="Settings">
+      <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+        <circle cx="10" cy="10" r="2.6"/>
+        <path d="M10 2.2v2M10 15.8v2M2.2 10h2M15.8 10h2M4.5 4.5l1.4 1.4M14.1 14.1l1.4 1.4M15.5 4.5l-1.4 1.4M5.9 14.1l-1.4 1.4"/>
+      </svg>
+    </button>
+  </header>
+
+  <main class="stage">
+    <div class="ctx">
+      <span class="pip"></span>
+      <span id="ctxText">not configured</span>
+    </div>
+
+    <div class="orbwrap" id="orbwrap" data-s="idle">
+      <div class="glow"></div>
+      <div class="orb">
+        <div class="track"></div>
+        <div class="ring" id="ring"></div>
+        <div class="core">
+          <div class="orb-num" id="orbNum">—</div>
+          <div class="orb-lbl" id="orbLbl">standby</div>
+        </div>
+      </div>
+    </div>
+
+    <h1 class="state" id="stateWord">Idle</h1>
+    <p class="sub" id="subText">server is off</p>
+
+    <div class="actions" id="actions"></div>
+  </main>
+
+  <nav class="dock">
+    <button id="dockLogs">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+        <path d="M3 4.5h10M3 8h10M3 11.5h6"/>
+      </svg>
+      Logs
+    </button>
+    <button id="dockSessions">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+        <circle cx="4" cy="4.5" r="1.4"/><circle cx="4" cy="11.5" r="1.4"/>
+        <path d="M7.5 4.5h6M7.5 11.5h6"/>
+      </svg>
+      Machines
+      <span class="badge" id="sessBadge" style="display:none">0</span>
+    </button>
+    <button id="dockBox">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M5 11L11.5 4.5M11.5 4.5H6.8M11.5 4.5v4.7"/>
+      </svg>
+      InstaBox
+    </button>
+  </nav>
+</div>
+
+<div class="scrim" id="scrim"></div>
+
+<!-- Setup sheet: API key only -->
+<section class="sheet" id="sheet-setup">
+  <div class="handle"></div>
+  <div class="sheet-head">
+    <h2 class="sheet-title">Setup</h2>
+    <button class="x" data-close aria-label="Close">✕</button>
+  </div>
+
+  <form id="setupForm" novalidate>
+    <div class="field" id="f-key">
+      <label>InstaBox API key</label>
+      <div class="row">
+        <input type="password" id="in-key" placeholder="ibk_••••••••••••••" autocomplete="off" spellcheck="false">
+        <button type="button" class="eye" id="eye">show</button>
+      </div>
+      <div class="field-msg">api key required</div>
+    </div>
+
+    <button class="btn btn-primary" type="submit" id="saveBtn">Save &amp; start</button>
+    <p class="empty" style="padding-top:14px">machine “ocmobile” is created if missing · key is used, never stored by us</p>
+  </form>
+</section>
+
+<!-- Logs sheet -->
+<section class="sheet" id="sheet-logs">
+  <div class="handle"></div>
+  <div class="sheet-head">
+    <h2 class="sheet-title">Logs</h2>
+    <button class="x" data-close aria-label="Close">✕</button>
+  </div>
+  <div class="logbar">
+    <button class="logbtn" id="btnCopyLogs">Copy all</button>
+    <button class="logbtn on" id="btnAutoScroll">Auto-scroll</button>
+    <button class="logbtn" id="btnExpandLogs">Expand</button>
+  </div>
+  <pre class="logbox" id="logbox"></pre>
+</section>
+
+<!-- Sessions / machines sheet -->
+<section class="sheet" id="sheet-sessions">
+  <div class="handle"></div>
+  <div class="sheet-head">
+    <h2 class="sheet-title">Machines</h2>
+    <button class="x" data-close aria-label="Close">✕</button>
+  </div>
+  <div class="logbar">
+    <button class="logbtn" id="btnRefreshSessions">↻ Refresh</button>
+  </div>
+  <div id="sessionsList"></div>
+</section>
+
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+// ═══════════════════════════════════════════════════════════════════════
+// OCMobile — InstaBox edition (GitHub Pages + Cloudflare Worker proxy)
+//
+// The InstaBox API sends NO CORS headers, so a static page cannot call it
+// directly. Everything goes through a tiny stateless Cloudflare Worker
+// (worker.js) that forwards the visitor's key and adds CORS headers.
+//
+// Behaviour:
+//   • On load (or right after the key is saved) it SCANS for the visitor's
+//     machine — any name, since each account has at most one — and keeps the
+//     status label + colour live. If there is none, it CREATES one in the
+//     background and shows the Idle page meanwhile.
+//   • It survives reloads, browser closes, and other devices / other keys:
+//     machine state and logs live on InstaBox, so any valid key for the same
+//     account sees the same machine. A fresh pairing link is generated per
+//     session (links are single-use and short-lived).
+//   • Pressing Start: QUEUED (wake the machine) → STARTING (the three
+//     sub-phases: upgrade / service / pairing link) → LIVE.
+//   • Hold 3s to stop pauses the machine (only shown when it is safe to).
+// ═══════════════════════════════════════════════════════════════════════
+
+// ── CONFIG ────────────────────────────────────────────────────────────────
+const WORKER = "https://ocm-proxy.kushalkumarj.workers.dev"; // your Cloudflare Worker proxy
+const NEW_MACHINE_NAME = "ocmobile";        // name used only when creating a brand-new machine
+const PAIR_LOG = "/data/home/pair.log";     // where `opencode pair` writes its link
+const LS_KEY = "ocm_ibk";                   // convenience cache of the key in this browser only
+const SCAN_MS = 5000;                       // how often to re-scan machine state
+const SNAP_INTERVAL = 1800;                 // seconds between background snapshots (30 min)
+const SCRIPTS_DIR = "/data/home";           // where the snapshot scripts live (shared with DSHMobile)
+// ──────────────────────────────────────────────────────────────────────────
+
+// ── Snapshot scripts (SHARED with DSHMobile — identical content) ──────────
+// Uploaded to the machine on Start. They run INSIDE the machine and call the
+// InstaBox API directly (no CORS there). The API key is passed as $1, never
+// stored on the machine. Because both apps target the same machine, the
+// snapshots they create are shared automatically.
+//
+// savesnap.sh : prune oldest at the limit, save {machine}-{datetime}, wait ready
+// stop.sh     : run savesnap (wait ready), THEN suspend the machine
+// loop.sh     : run savesnap every SNAP_INTERVAL seconds while the machine is up
+const SAVESNAP_SH = `#!/usr/bin/env bash
+set -euo pipefail
+API="https://api.instabox.sh"
+MAX_SNAPSHOTS=5
+READY_TIMEOUT=1800
+POLL_INTERVAL=10
+KEY="\${1:-}"
+MACHINE_NAME="\${2:-ocmobile}"
+if [ -z "\$KEY" ]; then echo "usage: \$0 <ibk_api_key> [machine_name]" >&2; exit 2; fi
+hdr=(-H "X-API-Key: \$KEY" -H "Accept: application/json")
+uuidgen_cmd() { cat /proc/sys/kernel/random/uuid 2>/dev/null || node -e 'console.log(crypto.randomUUID())'; }
+api() { local method="\$1" path="\$2" body="\${3:-}"; local args=(-s -X "\$method" "\${hdr[@]}" -H "Idempotency-Key: \$(uuidgen_cmd)"); if [ -n "\$body" ]; then args+=(-H "Content-Type: application/json" -d "\$body"); fi; curl "\${args[@]}" "\$API\$path"; }
+echo "[savesnap] resolving machine '\$MACHINE_NAME'…"
+MACHINES=\$(api GET "/v1/machines")
+MID=\$(echo "\$MACHINES" | jq -r --arg n "\$MACHINE_NAME" '(.machines[]? | select(.name==\$n) | .id) // empty' | head -1)
+if [ -z "\$MID" ]; then MID=\$(echo "\$MACHINES" | jq -r '.machines[0].id // empty'); fi
+if [ -z "\$MID" ]; then echo "[savesnap] ERROR: no machine found" >&2; exit 1; fi
+MCNAME=\$(echo "\$MACHINES" | jq -r --arg id "\$MID" '.machines[]? | select(.id==\$id) | .name')
+MSTATE=\$(echo "\$MACHINES" | jq -r --arg id "\$MID" '.machines[]? | select(.id==\$id) | .state')
+echo "[savesnap] machine: \$MCNAME (\$MID) state=\$MSTATE"
+if [ "\$MSTATE" != "running" ]; then echo "[savesnap] ERROR: machine is '\$MSTATE' — must be running for a live snapshot" >&2; exit 1; fi
+COUNT=\$(api GET "/v1/snapshots" | jq '.snapshots | length')
+echo "[savesnap] existing snapshots: \$COUNT"
+if [ "\$COUNT" -ge "\$MAX_SNAPSHOTS" ]; then
+  OLDEST=\$(api GET "/v1/snapshots" | jq -r 'min_by(.createdAt) | .id')
+  ONAME=\$(api GET "/v1/snapshots" | jq -r --arg id "\$OLDEST" '.snapshots[]? | select(.id==\$id) | .name')
+  echo "[savesnap] at limit — deleting oldest: \$ONAME (\$OLDEST)"
+  curl -s -X DELETE "\${hdr[@]}" -H "Idempotency-Key: \$(uuidgen_cmd)" -H "X-Confirm-Delete: \$OLDEST" "\$API/v1/snapshots/\$OLDEST" -o /dev/null
+fi
+STAMP=\$(date -u +%Y-%m-%dT%H-%M-%S)
+SNAME="\${MCNAME}-\${STAMP}"
+echo "[savesnap] saving snapshot: \$SNAME"
+SAVE=\$(api POST "/v1/machines/\$MID/snapshots" "{\\"name\\":\\"\$SNAME\\"}")
+SID=\$(echo "\$SAVE" | jq -r '.id // empty')
+SSTATUS=\$(echo "\$SAVE" | jq -r '.status // empty')
+if [ -z "\$SID" ]; then echo "[savesnap] ERROR: save failed: \$SAVE" >&2; exit 1; fi
+echo "[savesnap] snapshot \$SID status=\$SSTATUS"
+if [ "\$SSTATUS" = "ready" ]; then echo "[savesnap] DONE: \$SNAME is ready"; exit 0; fi
+WAITED=0
+while [ "\$WAITED" -lt "\$READY_TIMEOUT" ]; do
+  sleep "\$POLL_INTERVAL"; WAITED=\$((WAITED + POLL_INTERVAL))
+  ST=\$(api GET "/v1/snapshots/\$SID" | jq -r '.status // empty')
+  echo "[savesnap] … \$ST (\${WAITED}s)"
+  if [ "\$ST" = "ready" ]; then echo "[savesnap] DONE: \$SNAME is ready after \${WAITED}s"; exit 0; fi
+  if [ "\$ST" = "failed" ]; then ERR=\$(api GET "/v1/snapshots/\$SID" | jq -r '.error.message // "unknown"'); echo "[savesnap] ERROR: snapshot failed: \$ERR" >&2; exit 1; fi
+done
+echo "[savesnap] ERROR: timed out after \${READY_TIMEOUT}s (snapshot still pending)" >&2
+exit 1
+`;
+
+const STOP_SH = `#!/usr/bin/env bash
+set -euo pipefail
+API="https://api.instabox.sh"
+HERE="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+KEY="\${1:-}"
+MACHINE_NAME="\${2:-ocmobile}"
+if [ -z "\$KEY" ]; then echo "usage: \$0 <ibk_api_key> [machine_name]" >&2; exit 2; fi
+hdr=(-H "X-API-Key: \$KEY" -H "Accept: application/json")
+uuidgen_cmd() { cat /proc/sys/kernel/random/uuid 2>/dev/null || node -e 'console.log(crypto.randomUUID())'; }
+# stop the background snapshot loop so it doesn't snapshot mid-stop
+pkill -f 'loop.sh' 2>/dev/null || true
+echo "[stop] saving snapshot before pause…"
+if ! "\$HERE/savesnap.sh" "\$KEY" "\$MACHINE_NAME"; then
+  echo "[stop] ERROR: snapshot failed — NOT pausing (machine left running)" >&2
+  exit 1
+fi
+echo "[stop] snapshot saved."
+MACHINES=\$(curl -s -X GET "\${hdr[@]}" "\$API/v1/machines")
+MID=\$(echo "\$MACHINES" | jq -r --arg n "\$MACHINE_NAME" '(.machines[]? | select(.name==\$n) | .id) // empty' | head -1)
+if [ -z "\$MID" ]; then MID=\$(echo "\$MACHINES" | jq -r '.machines[0].id // empty'); fi
+if [ -z "\$MID" ]; then echo "[stop] ERROR: no machine found" >&2; exit 1; fi
+echo "[stop] pausing machine \$MID…"
+OP=\$(curl -s -X POST "\${hdr[@]}" -H "Content-Type: application/json" -H "Idempotency-Key: \$(uuidgen_cmd)" -d '{}' "\$API/v1/machines/\$MID/suspend")
+OPID=\$(echo "\$OP" | jq -r '.id // empty')
+if [ -z "\$OPID" ]; then echo "[stop] ERROR: suspend failed: \$OP" >&2; exit 1; fi
+echo "[stop] suspend queued (\$OPID). The machine (and this script) will pause shortly."
+exit 0
+`;
+
+const LOOP_SH = `#!/usr/bin/env bash
+set -uo pipefail
+HERE="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+KEY="\${1:-}"
+MACHINE_NAME="\${2:-ocmobile}"
+INTERVAL="\${3:-${SNAP_INTERVAL}}"
+if [ -z "\$KEY" ]; then echo "usage: \$0 <ibk_api_key> [machine_name] [interval_seconds]" >&2; exit 2; fi
+echo "[loop] started: savesnap every \${INTERVAL}s for '\$MACHINE_NAME'"
+while true; do
+  if "\$HERE/savesnap.sh" "\$KEY" "\$MACHINE_NAME"; then
+    echo "[loop] snapshot ok; next in \${INTERVAL}s"
+  else
+    echo "[loop] snapshot failed (will retry next cycle)"
+  fi
+  sleep "\$INTERVAL"
+done
+`;
+
+const $ = id => document.getElementById(id);
+const E = {
+  apiKey:$("in-key"), saveBtn:$("saveBtn"),
+  scrim:$("scrim"), gear:$("gear"), eye:$("eye"),
+  sheetSetup:$("sheet-setup"), sheetLogs:$("sheet-logs"), sheetSessions:$("sheet-sessions"),
+  setupForm:$("setupForm"), fKey:$("f-key"),
+  ctxText:$("ctxText"), orbwrap:$("orbwrap"), ring:$("ring"), orbNum:$("orbNum"), orbLbl:$("orbLbl"),
+  stateWord:$("stateWord"), subText:$("subText"), actions:$("actions"),
+  dockLogs:$("dockLogs"), dockSessions:$("dockSessions"), dockBox:$("dockBox"), sessBadge:$("sessBadge"),
+  logbox:$("logbox"), btnCopyLogs:$("btnCopyLogs"), btnAutoScroll:$("btnAutoScroll"), btnExpandLogs:$("btnExpandLogs"),
+  sessionsList:$("sessionsList"), btnRefreshSessions:$("btnRefreshSessions"),
+  toast:$("toast"),
+};
+
+const S = {
+  key:"", machine:null,           // the visitor's single machine (any name)
+  link:"",
+  mode:"idle",                    // idle | creating | queued | starting | ready | stopping | error
+  msgText:"", msgKind:"",
+  startedAt:0, readyAt:0,
+  logRaw:"", autoScroll:true,
+  scanTimer:null, lastActHtmlKey:"",
+  scanning:false,                 // a scan is in flight
+  autoCreating:false,             // background create is running
+  subPhase:0,                     // during "starting": 1=upgrade, 2=generate link, 3=wait for link
+  runStartedAt:0,                 // server-reported run start (ms epoch); 0 = unknown
+};
+
+// Server-authoritative uptime: ms since the machine's current run began.
+// Falls back to the client-side timer if runStartedAt is unknown.
+function uptimeMs(){
+  if(S.runStartedAt) return Date.now() - S.runStartedAt;
+  return Date.now() - (S.readyAt || S.startedAt || Date.now());
+}
+
+// Refresh runStartedAt from the machine object (called on scan / when ready).
+function syncRunStartedAt(){
+  const m = S.machine;
+  if(m && m.runStartedAt){
+    const t = Date.parse(m.runStartedAt);
+    if(!isNaN(t)) S.runStartedAt = t;
+  }
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ═══════════════════════════════════════════════════════════════════════
+// InstaBox client (through the Worker)
+// ═══════════════════════════════════════════════════════════════════════
+function uuid(){
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random()*16|0, v = c==='x' ? r : (r & 0x3 | 0x8); return v.toString(16);
+  });
+}
+function mid(){ return S.machine ? S.machine.id : ""; }
+
+// One call through the Worker. `body` present => POST, else GET.
+async function ibk(method, path, body, timeoutMs){
+  timeoutMs = timeoutMs || 60000;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  const headers = { "X-API-Key": S.key, "Accept":"application/json" };
+  if(body !== undefined && body !== null) headers["Content-Type"] = "application/json";
+  if(method !== "GET") headers["Idempotency-Key"] = uuid();
+  try{
+    const r = await fetch(WORKER.replace(/\/+$/,"") + path, {
+      method, headers, credentials:"omit", signal: ctrl.signal,
+      body: (body !== undefined && body !== null) ? JSON.stringify(body) : undefined,
+    });
+    const text = await r.text();
+    let data = null; try{ data = text ? JSON.parse(text) : null; }catch(_){ data = text; }
+    return { ok:r.ok, status:r.status, data };
+  }finally{
+    clearTimeout(t);
+  }
+}
+
+// Run a command in the machine. Returns {stdout, stderr, exitCode}.
+async function exec(cmd, timeoutSeconds, idOverride){
+  const id = idOverride || mid();
+  const r = await ibk("POST", "/v1/machines/" + id + "/exec",
+    { cmd, timeoutSeconds: timeoutSeconds || 60 }, (timeoutSeconds || 60) * 1000 + 10000);
+  if(!r.ok) throw new Error("exec failed (HTTP " + r.status + "): " + errMsg(r.data));
+  return r.data || {};
+}
+
+function errMsg(d){
+  if(d && d.error && d.error.message) return d.error.message;
+  if(typeof d === "string") return d.slice(0,160);
+  return "request failed";
+}
+
+// Follow an operation to a terminal state.
+async function waitOp(opId, maxMs){
+  const deadline = Date.now() + (maxMs || 120000);
+  while(Date.now() < deadline){
+    const r = await ibk("GET", "/v1/operations/" + opId, null, 20000);
+    if(r.ok && r.data && (r.data.state === "succeeded" || r.data.state === "failed")) return r.data;
+    await sleep(2500);
+  }
+  return { state:"timeout" };
+}
+
+// The visitor's single machine: the first one in the account (any name), or null.
+async function findMachine(){
+  const r = await ibk("GET", "/v1/machines", null, 25000);
+  if(!r.ok) throw new Error(errMsg(r.data));
+  const list = (r.data && r.data.machines) || [];
+  return list[0] || null;
+}
+
+// Create a brand-new machine (only when the account has none).
+async function createMachine(){
+  appendLog("no machine yet — creating “" + NEW_MACHINE_NAME + "”…\n");
+  const c = await ibk("POST", "/v1/machines", { name: NEW_MACHINE_NAME, templateId: "agent-browser" }, 60000);
+  if(!c.ok) throw new Error("create failed: " + errMsg(c.data));
+  const op = await waitOp(c.data && c.data.id, 240000);
+  if(op.state !== "succeeded" || !op.machine) throw new Error("could not create machine: " + ((op.error && op.error.message) || op.state));
+  S.machine = op.machine;
+  appendLog("created “" + (op.machine.name || NEW_MACHINE_NAME) + "”\n");
+  return S.machine;
+}
+
+// Bring the machine to running+ready. Handles suspended/stopped/starting.
+async function ensureRunning(){
+  let m = S.machine || await findMachine();
+  if(!m) throw new Error("machine not found");
+  S.machine = m;
+  const st = m.state;
+  if(st === "running"){
+    // fall through to the ready-poll below
+  } else if(st === "suspended" || st === "stopped"){
+    const act = st === "suspended" ? "resume" : "start";
+    appendLog(act + "ing machine…\n");
+    const op = await ibk("POST", "/v1/machines/" + m.id + "/" + act, {}, 30000);
+    if(!op.ok) throw new Error(act + " failed: " + errMsg(op.data));
+    const done = await waitOp(op.data && op.data.id, 150000);
+    if(done.state !== "succeeded") throw new Error(act + " failed: " + ((done.error && done.error.message) || done.state));
+  } else if(["creating","starting","resuming"].includes(st)){
+    if(m.operationId){ const done = await waitOp(m.operationId, 150000); if(done.state !== "succeeded") throw new Error("machine not ready"); }
+  } else {
+    throw new Error("machine is “" + st + "”");
+  }
+  for(let i = 0; i < 50; i++){
+    const cur = await ibk("GET", "/v1/machines/" + mid(), null, 20000);
+    if(cur.ok && cur.data){ S.machine = cur.data; }
+    if(S.machine.state === "running" && S.machine.runtime && S.machine.runtime.ready) return S.machine;
+    if(S.machine.state === "error") throw new Error("machine entered error state");
+    await sleep(2500);
+  }
+  throw new Error("machine did not become ready in time");
+}
+
+// Is the OpenCode background service actually running in the machine?
+async function opencodeRunning(){
+  try{
+    const r = await exec("ps -eo args 2>/dev/null | grep -c '[o]pencode.*serve' || true", 20);
+    return parseInt((r.stdout || "0").trim(), 10) > 0;
+  }catch(_){ return false; }
+}
+
+// Force-upgrade OpenCode to the latest (major), then restart its service.
+// Best-effort: a slow/failed step is logged and skipped, never fatal.
+async function setupOpenCode(){
+  appendLog("upgrading opencode…\n");
+  try{
+    const r = await exec("opencode upgrade --major --method npm 2>&1 | tail -3; opencode --version", 240);
+    appendLog((r.stdout || "").trim().split("\n").pop() + "\n");
+  }catch(e){
+    appendLog("upgrade step skipped (" + ((e && e.message) || "timeout") + ") — continuing\n");
+  }
+  try{
+    appendLog("restarting opencode service…\n");
+    await exec("opencode service restart >/dev/null 2>&1; sleep 1; echo service-restarted", 90);
+  }catch(e){
+    appendLog("service restart skipped — continuing\n");
+  }
+}
+
+// Launch a fresh `opencode pair --remote` (detached), writing to pair.log.
+async function launchPair(){
+  await exec(
+    "pkill -f 'opencode pair' 2>/dev/null; sleep 1; " +
+    "cd /data/home && rm -f " + PAIR_LOG + "; " +
+    "setsid bash -c 'opencode pair --remote --yes' > " + PAIR_LOG + " 2>&1 < /dev/null & echo done",
+    25
+  );
+}
+
+// Read the pairing link straight from the API: fetch ~/pair.log and pull the
+// connect URL out (stripping ANSI codes). No link server.
+async function readLink(){
+  if(!mid()) return "";
+  try{
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 15000);
+    const r = await fetch(WORKER.replace(/\/+$/,"") + "/v1/machines/" + mid() + "/files/content?path=" + encodeURIComponent(PAIR_LOG), {
+      headers: { "X-API-Key": S.key, "Accept":"application/octet-stream, */*" },
+      credentials:"omit", signal: ctrl.signal,
+    });
+    clearTimeout(t);
+    if(!r.ok) return "";
+    const raw = await r.text();
+    const clean = raw.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    const m = clean.match(/https:\/\/[^\s]+\/auth\/connect\/[^\s]+/);
+    return m ? m[0] : "";
+  }catch(_){ return ""; }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Snapshot scripts — installed in the machine on Start, run there.
+// SHARED with DSHMobile (identical content); same machine → shared snapshots.
+// ═══════════════════════════════════════════════════════════════════════
+
+// Write savesnap.sh / stop.sh / loop.sh into the machine and make them
+// executable. Called on every Start AND on Stop to guarantee they exist.
+async function installScripts(){
+  const write = (name, content) =>
+    exec("cat > " + SCRIPTS_DIR + "/" + name + " <<'OCMEOF'\n" + content + "OCMEOF\nchmod +x " + SCRIPTS_DIR + "/" + name, 20);
+  await write("savesnap.sh", SAVESNAP_SH);
+  await write("stop.sh", STOP_SH);
+  await write("loop.sh", LOOP_SH);
+  appendLog("snapshot scripts installed\n");
+}
+
+// Install scripts and verify they landed (stop.sh exists + is executable).
+// Used on Start and Stop to guarantee the scripts are present before we rely on them.
+async function ensureScripts(){
+  try{
+    await installScripts();
+    // verify stop.sh exists and is executable
+    const check = await exec("test -x " + SCRIPTS_DIR + "/stop.sh && echo OK || echo MISSING", 10);
+    if((check.stdout || "").trim() !== "OK"){
+      appendLog("WARNING: stop.sh verification failed — may not exist\n");
+      return false;
+    }
+    appendLog("scripts verified (stop.sh exists + executable)\n");
+    return true;
+  }catch(e){
+    appendLog("ERROR installing scripts: " + ((e && e.message) || "error") + "\n");
+    return false;
+  }
+}
+
+// Launch loop.sh detached (30-min background snapshots). Kill any old loop
+// first so we don't stack duplicates. Runs in the machine, survives browser
+// close, and dies naturally when the machine pauses.
+async function startSnapLoop(){
+  try{
+    await exec("pkill -f 'loop.sh' 2>/dev/null; sleep 1; " +
+      "cd " + SCRIPTS_DIR + " && setsid bash -c './loop.sh \"" + S.key + "\" \"" + (S.machine ? S.machine.name : NEW_MACHINE_NAME) + "\" " + SNAP_INTERVAL + "' > " + SCRIPTS_DIR + "/snap-loop.log 2>&1 < /dev/null & echo started", 20);
+    appendLog("snapshot loop started (every " + Math.round(SNAP_INTERVAL / 60) + " min)\n");
+  }catch(e){
+    appendLog("snapshot loop start failed: " + ((e && e.message) || "error") + "\n");
+  }
+}
+
+// Trigger the in-machine stop: ensure scripts exist, then launch stop.sh
+// detached. It saves a snapshot (waits for ready), then suspends. Runs
+// INSIDE the machine, so it completes even if the user closes the site.
+// We verify the scripts landed and that stop.log shows progress.
+async function runStopScript(){
+  // 1. ensure scripts are present (re-install + verify)
+  const ok = await ensureScripts();
+  if(!ok){
+    appendLog("ERROR: could not ensure scripts — stop may fail\n");
+    throw new Error("scripts not available");
+  }
+  // 2. kill opencode pair + the background loop
+  await exec("pkill -f 'opencode pair' 2>/dev/null; pkill -f 'loop.sh' 2>/dev/null; true", 15).catch(()=>{});
+  // 3. clear old stop.log and launch stop.sh detached
+  await exec("rm -f " + SCRIPTS_DIR + "/stop.log; " +
+    "cd " + SCRIPTS_DIR + " && setsid bash -c './stop.sh \"" + S.key + "\" \"" + (S.machine ? S.machine.name : NEW_MACHINE_NAME) + "\"' > " + SCRIPTS_DIR + "/stop.log 2>&1 < /dev/null & echo started", 20);
+  appendLog("stop script launched (snapshot → pause, runs in machine)\n");
+  // 4. verify it started (poll stop.log for a few seconds)
+  for(let i = 0; i < 5; i++){
+    await sleep(1000);
+    try{
+      const log = await exec("cat " + SCRIPTS_DIR + "/stop.log 2>/dev/null | head -3", 5);
+      const content = (log.stdout || "").trim();
+      if(content.includes("[stop]")){
+        appendLog("stop.sh confirmed running (log shows progress)\n");
+        return;
+      }
+    }catch(_){}
+  }
+  appendLog("WARNING: stop.sh may not have started (no log progress after 5s)\n");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Scan loop — keeps the machine state + label live, auto-creates if missing
+// ═══════════════════════════════════════════════════════════════════════
+function machineLabel(){
+  if(!S.machine) return "no machine";
+  return S.machine.name || "machine";
+}
+
+async function scan(){
+  if(S.scanning || !S.key) return;
+  S.scanning = true;
+  try{
+    // While a start/pause flow is driving the UI, don't fight it.
+    const busy = ["queued","starting","stopping"].includes(S.mode);
+    const m = await findMachine();
+
+    if(!m){
+      // No machine: auto-create in the background, show Idle meanwhile.
+      if(!S.autoCreating && !busy){
+        S.autoCreating = true;
+        S.mode = "creating"; S.msgText = "creating your machine…"; renderView();
+        try{
+          await createMachine();
+          S.mode = "idle"; S.msgText = "machine ready — press start"; renderView();
+        }catch(e){
+          S.mode = "idle"; S.msgText = "could not create machine — press start to retry"; renderView();
+          appendLog("auto-create failed: " + ((e && e.message) || "error") + "\n");
+        }finally{
+          S.autoCreating = false;
+        }
+      }
+      return;
+    }
+
+    // We have a machine. Update the shared state + label.
+    const changed = !S.machine || S.machine.id !== m.id || S.machine.state !== m.state;
+    S.machine = m;
+    if(m.state === "running") syncRunStartedAt();   // keep server uptime current
+
+    // While "stopping" (the in-machine stop.sh is saving a snapshot then
+    // suspending), watch for the machine to actually suspend and flip to idle.
+    if(S.mode === "stopping"){
+      if(m.state === "suspended" || m.state === "stopped"){
+        hideLink();
+        S.mode = "idle"; S.msgText = "machine paused"; renderView();
+        setMsg("paused — snapshot saved", "ok");
+        refreshList();
+      }
+      return;
+    }
+    if(busy) return; // a flow owns the UI right now
+
+    if(m.state === "running"){
+      // Machine is up (maybe started on another device). Surface a fresh link.
+      if(S.mode !== "ready"){
+        // Auto-generate: check logs/opencode, then pair if needed.
+        await autoConnect();
+      }
+    } else {
+      // Not running: sit idle (unless we just came from ready/stopping).
+      if(S.mode === "ready" || S.mode === "error"){ S.mode = "idle"; }
+      if(S.mode === "idle"){
+        S.msgText = m.state === "suspended" ? "machine paused — press start"
+                  : m.state === "stopped"   ? "machine stopped — press start"
+                  : "press start";
+      }
+      renderView();
+    }
+    if(changed) refreshList();
+  }catch(e){
+    // transient network/worker error — keep the current view, try again next tick
+  }finally{
+    S.scanning = false;
+  }
+}
+
+// Machine is running but we have no link yet: read logs, else check the
+// opencode service, else set it up, then generate a fresh link.
+async function autoConnect(){
+  S.mode = "starting"; S.msgText = "connecting…"; S.startedAt = Date.now(); renderView();
+  try{
+    // 1. existing link in the log?
+    let link = await readLink();
+    if(!link){
+      // 2. is opencode already serving? if so just pair.
+      const running = await opencodeRunning();
+      if(!running){
+        // 3. not running -> upgrade + restart service
+        S.msgText = "setting up opencode…"; renderView();
+        await setupOpenCode();
+      }
+      // 4. generate a fresh pairing link
+      S.msgText = "generating pairing link…"; renderView();
+      await launchPair();
+      const deadline = Date.now() + 70000;
+      while(Date.now() < deadline){
+        link = await readLink();
+        if(link) break;
+        await sleep(2500);
+      }
+    }
+    if(link){ showLink(link); }
+    else { S.mode = "idle"; S.msgText = "machine running — press start"; renderView(); }
+  }catch(e){
+    S.mode = "error"; renderView();
+    setMsg((e && e.message) || "could not connect", "err");
+  }
+}
+
+function startScanLoop(){
+  stopScanLoop();
+  S.scanTimer = setInterval(scan, SCAN_MS);
+}
+function stopScanLoop(){
+  if(S.scanTimer){ clearInterval(S.scanTimer); S.scanTimer = null; }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Flows
+// ═══════════════════════════════════════════════════════════════════════
+async function start(){
+  const key = (E.apiKey.value || "").trim();
+  if(key){
+    S.key = key;
+    localStorage.setItem(LS_KEY, key);
+    E.apiKey.value = "";
+    closeSheets();
+    startScanLoop();
+  } else if(!S.key){
+    S.key = localStorage.getItem(LS_KEY) || "";
+  }
+  if(!S.key){ openSetup(false); setMsg("save your API key first", "err"); return; }
+
+  stopScanLoop(); // this flow owns the UI now
+  setMsg("");
+  // Go straight to QUEUED (no fake starting flash).
+  S.mode = "queued"; S.msgText = "waking the machine…"; S.msgKind = ""; S.startedAt = Date.now(); S.readyAt = 0;
+  S.logRaw = ""; renderLogs(); renderView();
+  try{
+    // 0. validate key
+    const me = await ibk("GET", "/v1/me", null, 20000);
+    if(!me.ok) throw new Error("invalid API key: " + errMsg(me.data));
+    appendLog("key ok\n");
+
+    // 1. find / create machine (QUEUED phase)
+    S.machine = await findMachine();
+    if(!S.machine){
+      S.msgText = "creating your machine…"; renderView();
+      await createMachine();
+    }
+
+    // 2. wake it (still QUEUED)
+    S.msgText = "waking the machine…"; renderView();
+    await ensureRunning();
+
+    // 3. STARTING phase — three sub-phases, each lights one ring segment.
+    S.mode = "starting";
+
+    // 3a. sub-phase 1: upgrade / start opencode (skip if already serving)
+    S.subPhase = 1; S.msgText = "upgrading opencode…"; renderView();
+    const running = await opencodeRunning();
+    if(!running){
+      await setupOpenCode();
+    } else {
+      appendLog("opencode already running — skipping upgrade\n");
+    }
+
+    // 3b. sub-phase 2: generate the pairing link
+    S.subPhase = 2; S.msgText = "generating pairing link…"; renderView();
+    await launchPair();
+
+    // 3c. sub-phase 3: wait for the link
+    S.subPhase = 3; S.msgText = "waiting for link…"; renderView();
+    const deadline = Date.now() + 70000;
+    let link = "";
+    while(Date.now() < deadline){
+      link = await readLink();
+      if(link) break;
+      await sleep(2500);
+    }
+
+    // install + verify scripts, then start the background snapshot loop
+    // (do this BEFORE showing the link so it runs even if the link wait times out)
+    await ensureScripts();
+    await startSnapLoop();
+
+    if(link){ showLink(link); return; }
+    S.mode = "error"; renderView();
+    setMsg("no link produced — open logs", "err");
+  }catch(e){
+    S.mode = "error"; renderView();
+    setMsg((e && e.name === "AbortError") ? "timed out — try again" : ((e && e.message) || "could not start"), "err");
+  }finally{
+    startScanLoop();
+  }
+}
+
+async function newLink(){
+  const btn = E.actions.querySelector('[data-act="newlink"]');
+  if(btn){ btn.disabled = true; btn.textContent = "Generating…"; }
+  appendLog("— new link —\n");
+  stopScanLoop();
+  try{
+    if(!S.key) S.key = localStorage.getItem(LS_KEY) || "";
+    if(!S.machine){ const m = await findMachine(); if(m) S.machine = m; }
+    await launchPair();
+    const deadline = Date.now() + 50000;
+    while(Date.now() < deadline){
+      const link = await readLink();
+      if(link){ showLink(link); setMsg("new link ready", "ok"); return; }
+      await sleep(2500);
+    }
+    setMsg("no new link — try again", "err");
+  }catch(e){
+    setMsg("could not make a new link: " + ((e && e.message) || "error"), "err");
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = "New link"; }
+    startScanLoop();
+  }
+}
+
+async function pauseMachine(){
+  if(!mid()){ setMsg("nothing to pause", "warn"); return; }
+  stopScanLoop();
+  S.key = S.key || localStorage.getItem(LS_KEY) || "";
+  S.mode = "stopping"; renderView();
+  setMsg("saving snapshot…");   // stop.sh saves the snapshot (waits for ready), then pauses
+  appendLog("— stop —\n");
+  try{
+    // Fire-and-forget: launch stop.sh INSIDE the machine. It kills opencode
+    // pair + the loop, saves a snapshot, waits until it's ready, then suspends
+    // the machine — all independent of this browser, so it finishes even if the
+    // user closes the site right after clicking stop.
+    await runStopScript();
+    hideLink();
+    S.mode = "stopping"; S.msgText = "saving snapshot, then pausing… (you can close this)"; renderView();
+    startScanLoop();   // let scan detect the machine going suspended
+  }catch(e){
+    S.mode = S.link ? "ready" : "idle"; renderView();
+    setMsg("could not start stop: " + ((e && e.message) || "error"), "err");
+    startScanLoop();
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// UI layer
+// ═══════════════════════════════════════════════════════════════════════
+const HOLD_MS = 3000;
+const HEAD_WORDS = { idle:"Idle", creating:"Setting up", queued:"Queued", starting:"Starting", ready:"Live", stopping:"Saving", error:"Halted" };
+
+let toastTimer = null;
+function toast(msg){
+  const t = E.toast; if(!t) return;
+  t.textContent = msg; t.classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("on"), 2100);
+}
+function copyText(t){
+  try{ navigator.clipboard.writeText(t); }
+  catch(_){
+    const ta = document.createElement("textarea");
+    ta.value = t; document.body.appendChild(ta); ta.select();
+    try{ document.execCommand("copy"); }catch(__){}
+    ta.remove();
+  }
+}
+function fmtClock(ms){
+  const s = Math.max(0, Math.floor(ms/1000));
+  const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), sec = s%60;
+  const pad = n => String(n).padStart(2,"0");
+  return h > 0 ? (h + ":" + pad(m) + ":" + pad(sec)) : (pad(m) + ":" + pad(sec));
+}
+function setMsg(text, kind){ S.msgText = text || ""; S.msgKind = kind || ""; renderView(); }
+function swapText(node, text){ if(node && node.textContent !== text) node.textContent = text; }
+
+function getSubText(){
+  if(S.mode === "idle")     return S.msgText || "machine is paused";
+  if(S.mode === "creating") return S.msgText || "creating your machine…";
+  if(S.mode === "queued")   return "waiting...";          // only the queue state here
+  if(S.mode === "starting") return S.msgText || "setting up";
+  if(S.mode === "ready")    return "connected";
+  if(S.mode === "stopping") return S.msgText || "pausing";
+  if(S.mode === "error")    return S.msgText || "could not start";
+  return "";
+}
+
+// Status-label colour by machine state / phase.
+function ctxColor(){
+  const s = S.mode;
+  const st = S.machine ? S.machine.state : "";
+  if(s === "ready")    return "var(--teal)";                       // green
+  if(s === "queued" || s === "creating") return "var(--amber)";    // yellow
+  if(s === "stopping") return "#C08A7A";                           // greyish light red
+  if(s === "error")    return "var(--clay)";
+  // idle: colour by the real machine state
+  if(st === "running") return "var(--teal)";
+  if(st === "starting" || st === "resuming") return "var(--amber)";
+  return "var(--ink-3)";                                           // grey
+}
+
+// Three-segment ring for the "starting" phase (one segment per sub-phase:
+// 1 upgrade, 2 generate link, 3 wait for link). A segment is:
+//   • full teal   — its sub-phase is done
+//   • half teal   — its sub-phase is the current one (in progress)
+//   • faint track — its sub-phase has not started yet
+// Ring for the "starting" phase: a CONTINUOUS ring split into 3 equal parts
+// (one per sub-phase), with no gaps. Each part is coloured by progress:
+//   • done    → solid teal
+//   • current → medium teal
+//   • pending → light teal (same hue, low alpha — never gray)
+function startingRing(subPhase){
+  const TEAL  = "#12604F";                 // done
+  const MID   = "rgba(18,96,79,.55)";      // current (in progress)
+  const LIGHT = "rgba(18,96,79,.18)";      // pending
+  const n = 3;
+  const seg = 360 / n;                     // exactly equal parts, no gaps
+  const parts = [];
+  for(let i = 0; i < n; i++){
+    const start = i * seg - 90;            // start at 12 o'clock
+    const end = start + seg;
+    let color;
+    if(subPhase > i + 1)      color = TEAL;
+    else if(subPhase === i+1) color = MID;
+    else                      color = LIGHT;
+    parts.push(`${color} ${start}deg ${end}deg`);
+  }
+  return `conic-gradient(from 0deg, ${parts.join(", ")})`;
+}
+
+function renderView(){
+  const s = S.mode || "idle";
+  document.body.dataset.state = s;
+  E.orbwrap.dataset.s = (s === "creating") ? "queued" : s;
+
+  // Top label: the REAL machine name, coloured by state. No "· running" suffix.
+  E.ctxText.textContent = machineLabel();
+  E.ctxText.style.color = ctxColor();
+
+  let p = 0, num = "—", lbl = "standby";
+  if(s === "idle"){ p = 0; num = "—"; lbl = "standby"; }
+  else if(s === "creating"){ p = 0; num = "···"; lbl = "creating"; }
+  else if(s === "queued"){ p = 0; num = fmtClock(Date.now() - (S.startedAt || Date.now())); lbl = "queued"; }
+  else if(s === "starting"){ p = 0.5; num = "···"; lbl = "setup"; }
+  else if(s === "ready"){ p = 1; num = fmtClock(uptimeMs()); lbl = "uptime"; }
+  else if(s === "stopping"){ p = 0; num = "···"; lbl = "saving"; }
+  else if(s === "error"){ p = 0; num = "!"; lbl = "halted"; }
+
+  // The ring: during "starting" it shows THREE segments (one per sub-phase);
+  // every other phase uses the single continuous --p fill.
+  if(s === "starting"){
+    E.ring.style.background = startingRing(S.subPhase);
+    E.ring.style.removeProperty("--p");
+  } else {
+    E.ring.style.removeProperty("background");
+    E.ring.style.setProperty("--p", String(p));
+  }
+  E.orbNum.textContent = num;
+  E.orbLbl.textContent = lbl;
+  swapText(E.stateWord, HEAD_WORDS[s] || "Idle");
+  E.subText.className = "sub" + (s === "error" || S.msgKind === "err" ? " err" : (s === "ready" ? " ok" : ""));
+  swapText(E.subText, getSubText());
+
+  renderActions(false);
+}
+
+function renderActions(force){
+  const s = S.mode || "idle";
+  const key = [s, S.link || ""].join("|");
+  if(!force && S.lastActHtmlKey === key) return;
+  S.lastActHtmlKey = key;
+
+  const A = E.actions;
+  let html = "";
+  if(s === "idle"){
+    html = '<button class="btn btn-primary" data-act="start">Start session</button>';
+  } else if(s === "creating"){
+    html = '';                                   // nothing to do while it creates
+  } else if(s === "queued"){
+    html = '';                                   // no stop button while queued
+  } else if(s === "starting"){
+    html = '';                                   // no stop button while starting
+  } else if(s === "ready"){
+    const safeUrl = (S.link || "").replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");
+    const shortUrl = (S.link || "").replace(/^https?:\/\//, "");
+    html =
+      '<div class="url">' + shortUrl.replace(/</g,"&lt;") + '</div>' +
+      '<a class="btn btn-primary" href="' + safeUrl + '" target="_blank" rel="noopener">Open OpenCode <span class="arr">↗</span></a>' +
+      '<div class="chips">' +
+        '<button class="chip" data-act="copy">Copy link</button>' +
+        '<button class="chip" data-act="newlink">New link</button>' +
+      '</div>' +
+      '<button class="hold" data-hold="1"><span class="fill"></span><span class="lbl">Hold 3s to stop</span></button>';
+  } else if(s === "stopping"){
+    html = '';                                   // no button at all while saving
+  } else if(s === "error"){
+    html =
+      '<button class="btn btn-primary" data-act="start">Try again</button>' +
+      '<div class="chips">' +
+        '<button class="chip" data-act="logs">Open logs</button>' +
+        '<button class="chip" data-act="box">InstaBox ↗</button>' +
+      '</div>';
+  }
+
+  A.innerHTML = html;
+  const hold = A.querySelector("[data-hold]");
+  if(hold) bindHold(hold);
+  A.querySelectorAll("[data-act]").forEach(b => b.addEventListener("click", () => handleAct(b.dataset.act)));
+}
+
+function bindHold(btn){
+  const fill = btn.querySelector(".fill"), lbl = btn.querySelector(".lbl");
+  let timer = null, fired = false;
+  const begin = e => {
+    e.preventDefault(); fired = false;
+    btn.classList.add("holding");
+    if(lbl) lbl.textContent = "Keep holding…";
+    fill.style.transition = "transform " + HOLD_MS + "ms linear";
+    fill.style.transform = "scaleX(1)";
+    timer = setTimeout(() => { fired = true; btn.classList.remove("holding"); pauseMachine(); }, HOLD_MS);
+  };
+  const cancel = () => {
+    clearTimeout(timer); if(fired) return;
+    btn.classList.remove("holding");
+    if(lbl) lbl.textContent = "Hold 3s to stop";
+    fill.style.transition = "transform 180ms ease-out";
+    fill.style.transform = "scaleX(0)";
+  };
+  btn.addEventListener("pointerdown", begin);
+  btn.addEventListener("pointerup", cancel);
+  btn.addEventListener("pointerleave", cancel);
+  btn.addEventListener("pointercancel", cancel);
+}
+
+function handleAct(a){
+  if(a === "start") start();
+  else if(a === "copy"){ copyText(S.link || ""); toast("link copied"); }
+  else if(a === "newlink") newLink();
+  else if(a === "logs") openSheet("logs");
+  else if(a === "box"){ window.open("https://dashboard.instabox.sh", "_blank", "noopener"); }
+}
+
+function renderLogs(){
+  E.logbox.textContent = S.logRaw;
+  if(S.autoScroll) E.logbox.scrollTop = E.logbox.scrollHeight;
+}
+function appendLog(text){ S.logRaw += text; renderLogs(); }
+
+function showLink(url){
+  S.link = url;
+  if(!S.readyAt) S.readyAt = Date.now();
+  syncRunStartedAt();          // prefer the server's runStartedAt for uptime
+  S.mode = "ready";
+  renderView();
+}
+function hideLink(){ S.link = ""; S.readyAt = 0; S.runStartedAt = 0; renderActions(true); }
+
+// Machines sheet — lists the account's machines (there is usually one).
+async function refreshList(){
+  if(!S.key){ S.key = localStorage.getItem(LS_KEY) || ""; }
+  if(!S.key){ E.sessionsList.innerHTML = '<div class="empty">save your API key first</div>'; E.sessBadge.style.display="none"; return; }
+  E.sessionsList.innerHTML = '<div class="empty">loading…</div>';
+  try{
+    const r = await ibk("GET", "/v1/machines", null, 25000);
+    const machines = (r.ok && r.data && r.data.machines) || [];
+    const running = machines.filter(m => m.state === "running").length;
+    E.sessBadge.textContent = String(running);
+    E.sessBadge.style.display = running ? "grid" : "none";
+    if(!machines.length){ E.sessionsList.innerHTML = '<div class="empty">no machines</div>'; return; }
+    E.sessionsList.innerHTML = "";
+    for(const m of machines){
+      const row = document.createElement("div"); row.className = "srow";
+      const dot = document.createElement("span"); dot.className = "sdot";
+      dot.style.background = m.state === "running" ? "var(--teal)" : "var(--ink-3)";
+      const info = document.createElement("div"); info.className = "sinfo";
+      const nm = document.createElement("div"); nm.className = "sname"; nm.textContent = m.name || m.id;
+      const meta = document.createElement("div"); meta.className = "sage";
+      meta.textContent = m.state + (m.spec ? (" · " + m.spec.vcpus + "vCPU/" + Math.round(m.spec.memMiB/1024) + "GB") : "");
+      info.appendChild(nm); info.appendChild(meta);
+      const btn = document.createElement("button"); btn.className = "sstop";
+      const isMine = S.machine && S.machine.id === m.id;
+      btn.textContent = m.state === "running" ? "Pause" : "Open";
+      btn.onclick = () => {
+        S.machine = m;
+        if(m.state === "running") pauseMachine();
+        else start();
+      };
+      row.appendChild(dot); row.appendChild(info); row.appendChild(btn);
+      E.sessionsList.appendChild(row);
+    }
+  }catch(e){
+    E.sessionsList.innerHTML = '<div class="empty">could not load: ' + ((e && e.message) || "error").replace(/</g,"&lt;") + '</div>';
+  }
+}
+
+// Sheets & controls
+function openSheet(name){
+  closeSheets();
+  const el = $("sheet-" + name); if(el) el.classList.add("on");
+  E.scrim.classList.add("on");
+  if(name === "logs") requestAnimationFrame(renderLogs);
+  if(name === "sessions") refreshList();
+}
+function closeSheets(){
+  document.querySelectorAll(".sheet").forEach(s => s.classList.remove("on"));
+  E.scrim.classList.remove("on");
+}
+function openSetup(first){
+  E.apiKey.value = "";
+  E.fKey.classList.remove("err");
+  if(first){ document.body.classList.add("first"); E.sheetSetup.classList.add("first","on"); }
+  else openSheet("setup");
+}
+
+E.scrim.addEventListener("click", () => { if(!document.body.classList.contains("first")) closeSheets(); });
+document.querySelectorAll("[data-close]").forEach(b => b.addEventListener("click", closeSheets));
+E.gear.addEventListener("click", () => openSetup(false));
+E.dockLogs.addEventListener("click", () => openSheet("logs"));
+E.dockSessions.addEventListener("click", () => openSheet("sessions"));
+E.dockBox.addEventListener("click", () => window.open("https://dashboard.instabox.sh", "_blank", "noopener"));
+E.btnRefreshSessions.addEventListener("click", () => { refreshList(); toast("refreshing"); });
+E.btnAutoScroll.addEventListener("click", () => {
+  S.autoScroll = !S.autoScroll;
+  E.btnAutoScroll.classList.toggle("on", S.autoScroll);
+  if(S.autoScroll) E.logbox.scrollTop = E.logbox.scrollHeight;
+});
+E.btnCopyLogs.addEventListener("click", () => { copyText(E.logbox.textContent || ""); toast("logs copied"); });
+E.btnExpandLogs.addEventListener("click", () => {
+  const exp = E.logbox.classList.toggle("expanded");
+  E.btnExpandLogs.textContent = exp ? "Compact" : "Expand";
+});
+E.eye.addEventListener("click", () => {
+  const show = E.apiKey.type === "password";
+  E.apiKey.type = show ? "text" : "password";
+  E.eye.textContent = show ? "hide" : "show";
+});
+E.setupForm.addEventListener("submit", e => {
+  e.preventDefault();
+  const key = E.apiKey.value.trim();
+  if(!key){
+    E.fKey.classList.add("err","shake");
+    setTimeout(() => E.fKey.classList.remove("shake"), 340);
+    return;
+  }
+  // Save the key, then immediately start scanning (creates a machine if none).
+  S.key = key;
+  localStorage.setItem(LS_KEY, key);
+  E.apiKey.value = "";
+  document.body.classList.remove("first");
+  E.sheetSetup.classList.remove("first");
+  closeSheets();
+  toast("saved");
+  S.mode = "idle"; S.msgText = "scanning for machines…"; renderView();
+  startScanLoop();
+  scan();
+});
+
+// 1s ticker for the orb clock
+setInterval(() => {
+  if(S.mode === "queued" && S.startedAt) E.orbNum.textContent = fmtClock(Date.now() - S.startedAt);
+  else if(S.mode === "ready") E.orbNum.textContent = fmtClock(uptimeMs());
+}, 1000);
+
+// Boot: load the key if saved, then scan. No key -> first-run setup.
+async function boot(){
+  stopScanLoop();
+  hideLink();
+  S.mode = "idle"; S.msgText = ""; S.msgKind = "";
+  renderView();
+  S.key = localStorage.getItem(LS_KEY) || "";
+  if(!S.key){ openSetup(true); return; }
+  // Key present: scan now and keep scanning.
+  S.msgText = "scanning for machines…"; renderView();
+  startScanLoop();
+  await scan();
+}
+
+boot();
+</script>
+</body>
+</html>
