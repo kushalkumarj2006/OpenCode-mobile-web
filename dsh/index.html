@@ -1395,10 +1395,10 @@ done
       }
     }
 
-    // Is dsh web already running?
+    // Is dsh web already running? (matches "dsh web", "dsh --profile web", etc.)
     async function dshRunning() {
       try {
-        const r = await exec("ps -eo args 2>/dev/null | grep -c '[d]sh web' || true", 20);
+        const r = await exec("ps -eo args 2>/dev/null | grep -cE '[d]sh.*(web|--profile)' || true", 20);
         return parseInt((r.stdout || "0").trim(), 10) > 0;
       } catch (_) { return false; }
     }
@@ -1424,9 +1424,10 @@ done
     // ALWAYS kills any existing dsh first (prevents EADDRINUSE), then starts fresh
     // with the current tunnel host. Waits for the port to free up.
     async function startDsh() {
-      // Kill any existing dsh process and wait for port to free
+      // Kill any existing dsh process and wait for port to free.
+      // Match ALL dsh variants: "dsh web", "dsh --profile web", etc.
       appendLog("stopping any existing dsh…\n");
-      await exec("pkill -f 'dsh web' 2>/dev/null; true", 10).catch(() => {});
+      await exec("pkill -f 'dsh.*web' 2>/dev/null; pkill -f '/bin/dsh ' 2>/dev/null; true", 10).catch(() => {});
       // Wait for port 3080 to be free (up to 10s)
       for (let i = 0; i < 20; i++) {
         const check = await exec("(ss -ltn 2>/dev/null||netstat -ltn 2>/dev/null)|grep -c ':" + DSH_PORT + " ' || echo 0", 5);
