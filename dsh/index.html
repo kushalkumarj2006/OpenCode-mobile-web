@@ -1921,11 +1921,10 @@ done
       } else if (s === "creating" || s === "queued" || s === "starting") {
         html = '';                                   // nothing actionable / no stop while working
       } else if (s === "ready") {
-        const safeUrl = (S.link || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
         const shortUrl = (S.link || "").replace(/^https?:\/\//, "");
         html =
           '<div class="url">' + shortUrl.replace(/</g, "&lt;") + '</div>' +
-          '<a class="btn btn-primary" href="' + safeUrl + '" target="_blank" rel="noopener">Open DeepSeek Harness <span class="arr">↗</span></a>' +
+          '<button class="btn btn-primary" data-act="open">Open DeepSeek Harness <span class="arr">↗</span></button>' +
           '<button class="btn btn-ghost" data-act="copy">Copy link</button>' +
           '<button class="hold" data-hold="1"><span class="fill"></span><span class="lbl">Hold 3s to stop</span></button>';
       } else if (s === "stopping") {
@@ -1971,9 +1970,10 @@ done
 
     function handleAct(a) {
       if (a === "start") start();
+      else if (a === "open" && S.link) window.open(S.link, "_blank", "noopener,noreferrer");
       else if (a === "copy") { copyText(S.link || ""); toast("link copied"); }
       else if (a === "logs") openSheet("logs");
-      else if (a === "box") { window.open("https://dashboard.instabox.sh", "_blank", "noopener"); }
+      else if (a === "box") { window.open("https://dashboard.instabox.sh", "_blank", "noopener,noreferrer"); }
     }
 
     function renderLogs() {
