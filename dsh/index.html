@@ -1366,8 +1366,15 @@ done
       appendLog("node " + (v.stdout || "").trim() + "\n");
     }
 
-    // Sub-phase 2: latest npm + install @deepseek-ai/dsh.
+    // Sub-phase 2: latest npm + install @deepseek-ai/dsh (skip if already present).
     async function setupNpmDsh() {
+      // Check if dsh is already installed — if so, skip both npm and dsh install
+      const dshCheck = await exec("bash -lc 'command -v dsh >/dev/null 2>&1 && dsh --version 2>&1 | head -1 || echo MISSING'", 20);
+      const dshVer = (dshCheck.stdout || "").trim();
+      if (dshVer !== "MISSING" && dshVer) {
+        appendLog("dsh already installed (" + dshVer + ") — skipping npm + dsh install\n");
+        return;
+      }
       appendLog("installing npm + dsh…\n");
       await exec("bash -lc 'npm install -g npm@latest >/dev/null 2>&1; npm --version'", 120);
       await exec(
@@ -1614,8 +1621,6 @@ done
         const changed = !S.machine || S.machine.id !== m.id || S.machine.state !== m.state;
         S.machine = m;
         if (m.state === "running") syncRunStartedAt();   // keep server uptime current
-        // Reset autoConnect guard when machine state changes (e.g. stop→start cycle)
-        if (changed && m.state === "running") { _autoConnectDone = false; }
 
         // While "stopping" (the in-machine stop.sh is saving a snapshot then
         // suspending), watch for the machine to actually suspend and flip to
@@ -1632,7 +1637,7 @@ done
         if (busy) return;
 
         if (m.state === "running") {
-          if (S.mode !== "ready" && !_autoConnectBusy && !_autoConnectDone) {
+          if (S.mode !== "ready") {
             await autoConnect();
           }
         } else {
@@ -1665,57 +1670,48 @@ done
       } catch (_) { return false; }
     }
 
-    // Guard: prevent autoConnect from running more than once concurrently
-    // or being re-triggered by the scan loop while a previous attempt is in flight.
+    // Guard: prevent autoConnect from running concurrently (it's read-only,
+    // but we still don't want two instances racing on readLink/exec).
     let _autoConnectBusy = false;
-    let _autoConnectDone = false;  // reset when machine state changes
 
+    // autoConnect: READ-ONLY. Only tries to find an existing link.
+    // It NEVER starts dsh, installs anything, or creates tunnels.
+    // That's the manual Start button's job. autoConnect just surfaces
+    // a link if dsh is already running and has written one.
     async function autoConnect() {
-      if (_autoConnectBusy) { appendLog("autoConnect already running — skip\n"); return; }
+      if (_autoConnectBusy) return;
       _autoConnectBusy = true;
       S.mode = "starting"; S.msgText = "connecting…"; S.startedAt = Date.now(); renderView();
       try {
-        // 1. Try reading the link first (dsh may already be running from a previous Start)
+        // 1. Try reading the link immediately
         let link = await readLink();
-        if (link) { showLink(link); _autoConnectDone = true; return; }
+        if (link) { showLink(link); return; }
 
-        // 2. Wait a bit — dsh might still be writing the log after a recent start
-        appendLog("no link yet — waiting for dsh to write log…\n");
-        for (let i = 0; i < 6; i++) {
+        // 2. Wait up to 30s — dsh might be starting up and writing the log
+        for (let i = 0; i < 12; i++) {
           await sleep(2500);
           link = await readLink();
-          if (link) { showLink(link); _autoConnectDone = true; return; }
+          if (link) { showLink(link); return; }
         }
 
-        // 3. Is dsh already running? If so, just wait longer for the log.
+        // 3. No link found. Check if dsh is running (might just be slow).
         if (await dshRunning()) {
-          appendLog("dsh is running — waiting for link in log…\n");
+          // dsh is running but no link yet — wait another 30s
+          appendLog("dsh running — waiting for link…\n");
           S.msgText = "waiting for link…"; renderView();
-          const dl = Date.now() + 60000;
+          const dl = Date.now() + 30000;
           while (Date.now() < dl) {
             link = await readLink();
-            if (link) { showLink(link); _autoConnectDone = true; return; }
+            if (link) { showLink(link); return; }
             await sleep(2500);
           }
-          appendLog("dsh running but no link after 60s — it may be stuck\n");
-        } else if (await envReady()) {
-          // 4. Environment ready but dsh not running — start it (don't kill anything)
-          appendLog("env ready — starting dsh (not running)\n");
-          S.msgText = "starting dsh…"; renderView();
-          await setupOpenTunnel();
-          await startDsh();
-          const dl = Date.now() + 60000;
-          while (Date.now() < dl) { link = await readLink(); if (link) break; await sleep(2500); }
-        } else {
-          // 5. Fresh machine — full setup needed
-          link = await runSetup();
         }
 
-        if (link) { showLink(link); _autoConnectDone = true; }
-        else { S.mode = "idle"; S.msgText = "machine running — press start"; renderView(); }
+        // 4. Nothing worked. Show idle — user should press Start.
+        // Do NOT try to start dsh or install anything here.
+        S.mode = "idle"; S.msgText = "machine running — press start"; renderView();
       } catch (e) {
-        S.mode = "error"; renderView();
-        setMsg((e && e.message) || "could not connect", "err");
+        S.mode = "idle"; S.msgText = "machine running — press start"; renderView();
       } finally {
         _autoConnectBusy = false;
       }
@@ -1767,8 +1763,10 @@ done
         await startSnapLoop();
 
         if (link) { showLink(link); return; }
-        S.mode = "error"; renderView();
-        setMsg("no link produced — open logs", "err");
+        // No link within 90s. dsh may still be starting or may have failed.
+        // Set mode to idle so the user can press Start again. Don't let
+        // autoConnect restart dsh — it should only READ the link, not start dsh.
+        S.mode = "idle"; S.msgText = "machine running — press start to retry"; renderView();
       } catch (e) {
         S.mode = "error"; renderView();
         setMsg((e && e.name === "AbortError") ? "timed out — try again" : ((e && e.message) || "could not start"), "err");
@@ -1992,7 +1990,6 @@ done
       if (!S.readyAt) S.readyAt = Date.now();
       syncRunStartedAt();          // prefer the server's runStartedAt for uptime
       S.mode = "ready";
-      _autoConnectDone = true;     // suppress autoConnect from scan loop once we have a link
       renderView();
     }
     function hideLink() { S.link = ""; S.readyAt = 0; S.runStartedAt = 0; renderActions(true); }
