@@ -926,10 +926,22 @@ async function opencodeRunning(){
 async function setupOpenCode(){
   appendLog("upgrading opencode…\n");
   try{
-    const r = await exec("opencode upgrade --major --method npm 2>&1 | tail -3; opencode --version", 240);
-    appendLog((r.stdout || "").trim().split("\n").pop() + "\n");
+    const r = await exec("opencode upgrade --major --method npm 2>&1 | tail -3; opencode --version 2>&1", 240);
+    const out = (r.stdout || "").trim();
+    appendLog(out.split("\n").pop() + "\n");
+    // Verify opencode actually works (postinstall scripts may have been skipped)
+    if (out.includes("postinstall") || out.includes("Error") || !out.match(/v?\d+\.\d+/)) {
+      appendLog("opencode broken after upgrade — reinstalling with scripts…\n");
+      await exec("npm install -g --allow-scripts=@opencode/cli @opencode/cli 2>&1 | tail -2; opencode --version 2>&1", 300);
+    }
   }catch(e){
     appendLog("upgrade step skipped (" + ((e && e.message) || "timeout") + ") — continuing\n");
+  }
+  // Verify opencode is working before trying to use it
+  const check = await exec("opencode --version 2>&1 || echo BROKEN", 15);
+  if ((check.stdout || "").includes("BROKEN") || (check.stdout || "").includes("Error")) {
+    appendLog("opencode still broken — attempting full reinstall…\n");
+    await exec("npm uninstall -g @opencode/cli 2>/dev/null; npm install -g --allow-scripts=@opencode/cli @opencode/cli 2>&1 | tail -2; opencode --version 2>&1", 300);
   }
   try{
     appendLog("restarting opencode service…\n");
