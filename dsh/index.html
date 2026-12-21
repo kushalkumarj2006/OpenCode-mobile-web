@@ -1415,6 +1415,22 @@ done
 
     // Sub-phase 5: write start-dsh.sh and run dsh web detached with --trusted-host.
     async function startDsh() {
+      // If dsh is already running, just read its existing link — don't kill/restart.
+      if (await dshRunning()) {
+        appendLog("dsh already running — reading existing link\n");
+        let link = await readLink();
+        if (link) { showLink(link); return; }
+        // dsh running but no link in log yet — wait a bit
+        const dl = Date.now() + 30000;
+        while (Date.now() < dl) {
+          link = await readLink();
+          if (link) { showLink(link); return; }
+          await sleep(2500);
+        }
+        appendLog("dsh running but no link after 30s\n");
+        return;
+      }
+
       if (!S.publicHost) {
         // try to recover the host from an existing route
         const r = await exec("bash -lc 'opentunnel route list 2>&1 | grep -oE \"https://[a-z0-9.]+opentunnel\\\\.xyz\" | head -1'", 20);
@@ -1432,9 +1448,8 @@ done
         "PUB=\"https://$HOST\"\n" +
         "exec dsh web --port " + DSH_PORT + " --no-open --trusted-host \"$HOST\" --public-url \"$PUB\"\n";
       await exec("cat > " + DSH_SCRIPT + " <<'DSHSEOF'\n" + script + "DSHSEOF\nchmod +x " + DSH_SCRIPT, 20);
-      // stop any existing dsh, then start detached
-      await exec("pkill -f 'dsh web' 2>/dev/null; sleep 1; rm -f " + DSH_LOG + "; true", 15).catch(() => { });
-      await exec("setsid " + DSH_SCRIPT + " > " + DSH_LOG + " 2>&1 < /dev/null & echo started", 20);
+      // start detached (dsh is NOT running — we checked above)
+      await exec("rm -f " + DSH_LOG + "; setsid " + DSH_SCRIPT + " > " + DSH_LOG + " 2>&1 < /dev/null & echo started", 20);
       appendLog("dsh web starting on :" + DSH_PORT + "\n");
     }
 
@@ -1599,6 +1614,8 @@ done
         const changed = !S.machine || S.machine.id !== m.id || S.machine.state !== m.state;
         S.machine = m;
         if (m.state === "running") syncRunStartedAt();   // keep server uptime current
+        // Reset autoConnect guard when machine state changes (e.g. stop→start cycle)
+        if (changed && m.state === "running") { _autoConnectDone = false; }
 
         // While "stopping" (the in-machine stop.sh is saving a snapshot then
         // suspending), watch for the machine to actually suspend and flip to
@@ -1615,7 +1632,7 @@ done
         if (busy) return;
 
         if (m.state === "running") {
-          if (S.mode !== "ready") {
+          if (S.mode !== "ready" && !_autoConnectBusy && !_autoConnectDone) {
             await autoConnect();
           }
         } else {
@@ -1648,34 +1665,59 @@ done
       } catch (_) { return false; }
     }
 
+    // Guard: prevent autoConnect from running more than once concurrently
+    // or being re-triggered by the scan loop while a previous attempt is in flight.
+    let _autoConnectBusy = false;
+    let _autoConnectDone = false;  // reset when machine state changes
+
     async function autoConnect() {
+      if (_autoConnectBusy) { appendLog("autoConnect already running — skip\n"); return; }
+      _autoConnectBusy = true;
       S.mode = "starting"; S.msgText = "connecting…"; S.startedAt = Date.now(); renderView();
       try {
+        // 1. Try reading the link first (dsh may already be running from a previous Start)
         let link = await readLink();
-        if (!link) {
-          if (await dshRunning()) {
-            // dsh is already running — just read its link (restart to mint a fresh one if none)
-            link = await readLink();
-            if (!link) { await startDsh(); const dl = Date.now() + 60000; while (Date.now() < dl) { link = await readLink(); if (link) break; await sleep(2500); } }
-          } else if (await envReady()) {
-            // Environment is set up (nvm+dsh+opentunnel installed) but dsh isn't running.
-            // Just restart dsh + tunnel — skip the full install.
-            appendLog("env ready — restarting dsh (skipping full setup)\n");
-            S.msgText = "restarting dsh…"; renderView();
-            await setupOpenTunnel();
-            await startDsh();
-            const dl = Date.now() + 60000;
-            while (Date.now() < dl) { link = await readLink(); if (link) break; await sleep(2500); }
-          } else {
-            // Fresh machine — full setup needed
-            link = await runSetup();
-          }
+        if (link) { showLink(link); _autoConnectDone = true; return; }
+
+        // 2. Wait a bit — dsh might still be writing the log after a recent start
+        appendLog("no link yet — waiting for dsh to write log…\n");
+        for (let i = 0; i < 6; i++) {
+          await sleep(2500);
+          link = await readLink();
+          if (link) { showLink(link); _autoConnectDone = true; return; }
         }
-        if (link) { showLink(link); }
+
+        // 3. Is dsh already running? If so, just wait longer for the log.
+        if (await dshRunning()) {
+          appendLog("dsh is running — waiting for link in log…\n");
+          S.msgText = "waiting for link…"; renderView();
+          const dl = Date.now() + 60000;
+          while (Date.now() < dl) {
+            link = await readLink();
+            if (link) { showLink(link); _autoConnectDone = true; return; }
+            await sleep(2500);
+          }
+          appendLog("dsh running but no link after 60s — it may be stuck\n");
+        } else if (await envReady()) {
+          // 4. Environment ready but dsh not running — start it (don't kill anything)
+          appendLog("env ready — starting dsh (not running)\n");
+          S.msgText = "starting dsh…"; renderView();
+          await setupOpenTunnel();
+          await startDsh();
+          const dl = Date.now() + 60000;
+          while (Date.now() < dl) { link = await readLink(); if (link) break; await sleep(2500); }
+        } else {
+          // 5. Fresh machine — full setup needed
+          link = await runSetup();
+        }
+
+        if (link) { showLink(link); _autoConnectDone = true; }
         else { S.mode = "idle"; S.msgText = "machine running — press start"; renderView(); }
       } catch (e) {
         S.mode = "error"; renderView();
         setMsg((e && e.message) || "could not connect", "err");
+      } finally {
+        _autoConnectBusy = false;
       }
     }
 
