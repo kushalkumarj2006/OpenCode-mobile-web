@@ -1636,17 +1636,39 @@ done
     }
 
     // Machine running but no link yet: read the log, else run setup.
+    // Check if the environment is already set up (nvm + dsh + opentunnel installed).
+    // If true, we can skip the full runSetup() and just restart dsh.
+    async function envReady() {
+      try {
+        const r = await exec(
+          "bash -lc 'test -s \"$HOME/.nvm/nvm.sh\" && command -v dsh >/dev/null 2>&1 && command -v opentunnel >/dev/null 2>&1 && echo YES || echo NO'",
+          15
+        );
+        return (r.stdout || "").trim() === "YES";
+      } catch (_) { return false; }
+    }
+
     async function autoConnect() {
       S.mode = "starting"; S.msgText = "connecting…"; S.startedAt = Date.now(); renderView();
       try {
         let link = await readLink();
         if (!link) {
-          if (!(await dshRunning())) {
-            link = await runSetup();
-          } else {
-            // dsh already running — just read its link (restart to mint a fresh one if none)
+          if (await dshRunning()) {
+            // dsh is already running — just read its link (restart to mint a fresh one if none)
             link = await readLink();
             if (!link) { await startDsh(); const dl = Date.now() + 60000; while (Date.now() < dl) { link = await readLink(); if (link) break; await sleep(2500); } }
+          } else if (await envReady()) {
+            // Environment is set up (nvm+dsh+opentunnel installed) but dsh isn't running.
+            // Just restart dsh + tunnel — skip the full install.
+            appendLog("env ready — restarting dsh (skipping full setup)\n");
+            S.msgText = "restarting dsh…"; renderView();
+            await setupOpenTunnel();
+            await startDsh();
+            const dl = Date.now() + 60000;
+            while (Date.now() < dl) { link = await readLink(); if (link) break; await sleep(2500); }
+          } else {
+            // Fresh machine — full setup needed
+            link = await runSetup();
           }
         }
         if (link) { showLink(link); }
